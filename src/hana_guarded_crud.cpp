@@ -211,6 +211,7 @@ public:
 				break;
 			case 456:
 			case 457:
+			case 677:
 				error = "23514";
 				break;
 			case 293:

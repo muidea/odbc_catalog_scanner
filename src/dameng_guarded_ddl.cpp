@@ -140,6 +140,12 @@ static string Trimmed(string s) {
 	return s;
 }
 
+static bool IsDamengLOBType(const string &raw_type) {
+	auto upper = StringUtil::Upper(Trimmed(raw_type));
+	return upper == "TEXT" || upper == "CLOB" || upper == "BLOB" || upper == "LONGVARCHAR" ||
+	       upper == "LONGVARBINARY" || upper == "IMAGE" || upper == "BFILE";
+}
+
 static bool IsSignedInt64Literal(const string &s) {
 	if (s.empty() || s == "-") {
 		return false;
@@ -157,6 +163,39 @@ static bool IsSignedInt64Literal(const string &s) {
 	} catch (...) {
 		return false;
 	}
+}
+
+static bool IsCanonicalDecimalLiteral(const string &s) {
+	if (s.empty() || s.size() > 67 || s.find('\0') != string::npos) {
+		return false;
+	}
+	idx_t i = 0;
+	if (s[0] == '-') {
+		i = 1;
+		if (i >= s.size()) {
+			return false;
+		}
+	}
+	idx_t dot = s.find('.', i);
+	if (dot == string::npos || dot == i || dot + 1 >= s.size() || s.find('.', dot + 1) != string::npos) {
+		return false;
+	}
+	idx_t int_len = dot - i;
+	idx_t frac_len = s.size() - dot - 1;
+	if (int_len + frac_len > 65 || (int_len > 1 && s[i] == '0')) {
+		return false;
+	}
+	for (idx_t k = i; k < dot; k++) {
+		if (s[k] < '0' || s[k] > '9') {
+			return false;
+		}
+	}
+	for (idx_t k = dot + 1; k < s.size(); k++) {
+		if (s[k] < '0' || s[k] > '9') {
+			return false;
+		}
+	}
+	return true;
 }
 
 static string ValidSQLState(const string &candidate, const string &fallback) {
@@ -213,6 +252,7 @@ static string MapDamengDDLSQLState(SQLINTEGER native, const char *odbc_state, co
 	case -6606:
 	case -6607:
 		return "23503";
+	case -6604:
 	case -6605:
 		return "23514";
 	case -5504:
@@ -252,6 +292,7 @@ static bool IsDamengConfirmedNotExecuted(SQLINTEGER native, const string &messag
 	case -6602:
 	case -6606:
 	case -6607:
+	case -6604:
 	case -6605:
 	case -5504:
 	case -5510:
@@ -815,6 +856,12 @@ static string FormatDamengDefault(const string &kind, const string &value) {
 		}
 		return value;
 	}
+	if (kind == "decimal") {
+		if (!IsCanonicalDecimalLiteral(value)) {
+			RejectDDL("0A000", "source_definition", "invalid decimal default");
+		}
+		return value;
+	}
 	if (kind == "string") {
 		return Literal(value);
 	}
@@ -1069,6 +1116,18 @@ static string FormatCheckNodeSQLRec(const vector<DDLCheckNode> &nodes, idx_t idx
 			}
 			return val;
 		}
+		if (vk == "decimal") {
+			if (!IsCanonicalDecimalLiteral(val)) {
+				RejectLocal();
+			}
+			return val;
+		}
+		if (vk == "boolean") {
+			if (val != "true" && val != "false") {
+				RejectLocal();
+			}
+			return val == "true" ? "1" : "0";
+		}
 		if (vk == "string") {
 			if (val.size() > 4096 || val.find('\0') != string::npos) {
 				RejectLocal();
@@ -1082,11 +1141,11 @@ static string FormatCheckNodeSQLRec(const vector<DDLCheckNode> &nodes, idx_t idx
 		if (leaves > 16 || !ValidName(nd.column_name) || !nd.children.empty() || nd.values.size() != 1) {
 			RejectLocal();
 		}
-		if (nd.value_kind == "integer") {
+		if (nd.value_kind == "integer" || nd.value_kind == "decimal") {
 			if (nd.op != "=" && nd.op != "<>" && nd.op != "<" && nd.op != ">" && nd.op != "<=" && nd.op != ">=") {
 				RejectLocal();
 			}
-		} else if (nd.value_kind == "string") {
+		} else if (nd.value_kind == "string" || nd.value_kind == "boolean") {
 			if (nd.op != "=" && nd.op != "<>") {
 				RejectLocal();
 			}
@@ -1097,8 +1156,9 @@ static string FormatCheckNodeSQLRec(const vector<DDLCheckNode> &nodes, idx_t idx
 	}
 	if (nd.kind == "in") {
 		leaves++;
-		if (leaves > 16 || !ValidName(nd.column_name) || !nd.op.empty() || !nd.children.empty() || nd.values.empty() ||
-		    nd.values.size() > 32) {
+		if (leaves > 16 || !ValidName(nd.column_name) || !nd.op.empty() || !nd.children.empty() ||
+		    (nd.value_kind != "integer" && nd.value_kind != "decimal" && nd.value_kind != "string") ||
+		    nd.values.empty() || nd.values.size() > 32) {
 			RejectLocal();
 		}
 		vector<string> vals;
@@ -1111,11 +1171,11 @@ static string FormatCheckNodeSQLRec(const vector<DDLCheckNode> &nodes, idx_t idx
 	if (nd.kind == "between") {
 		leaves++;
 		if (leaves > 16 || !ValidName(nd.column_name) || !nd.op.empty() || !nd.children.empty() ||
-		    nd.value_kind != "integer" || nd.values.size() != 2) {
+		    (nd.value_kind != "integer" && nd.value_kind != "decimal") || nd.values.size() != 2) {
 			RejectLocal();
 		}
-		return Identifier(nd.column_name) + " BETWEEN " + fmt_val("integer", nd.values[0]) + " AND " +
-		       fmt_val("integer", nd.values[1]);
+		return Identifier(nd.column_name) + " BETWEEN " + fmt_val(nd.value_kind, nd.values[0]) + " AND " +
+		       fmt_val(nd.value_kind, nd.values[1]);
 	}
 	if (nd.kind == "and" || nd.kind == "or") {
 		if (!nd.column_name.empty() || !nd.op.empty() || !nd.value_kind.empty() || !nd.values.empty() ||
@@ -1357,6 +1417,10 @@ static DamengDDLIntent ParseUnifiedIntent(const vector<Value> &inputs) {
 			if (!IsSignedInt64Literal(def.default_value)) {
 				RejectLocal();
 			}
+		} else if (def.default_kind == "decimal") {
+			if (!IsCanonicalDecimalLiteral(def.default_value)) {
+				RejectLocal();
+			}
 		} else if (def.default_kind == "boolean") {
 			if (def.default_value != "true" && def.default_value != "false") {
 				RejectLocal();
@@ -1524,6 +1588,11 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 			return s.Scalar("SELECT COALESCE(MAX(NULLABLE),'') FROM ALL_TAB_COLUMNS WHERE OWNER=" + Literal(i.schema) +
 			                " AND TABLE_NAME=" + Literal(i.name) + " AND COLUMN_NAME=" + Literal(col));
 		};
+		auto col_type = [&](const string &tbl, const string &col) {
+			return Trimmed(s.Scalar("SELECT COALESCE(MAX(DATA_TYPE),'') FROM ALL_TAB_COLUMNS WHERE OWNER=" +
+			                        Literal(i.schema) + " AND TABLE_NAME=" + Literal(tbl) + " AND COLUMN_NAME=" +
+			                        Literal(col)));
+		};
 
 		string native_sql;
 		bool no_op_commit = false;
@@ -1626,10 +1695,19 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 					}
 					defs.push_back(std::move(col_def));
 				}
+				auto reject_create_lob_key = [&](const string &col_name) {
+					for (const auto &c : i.columns) {
+						if (c.name == col_name && (c.type == "text" || c.type == "bytea")) {
+							RejectDDL("0A000", "source_definition",
+							          "cannot use LOB column in key or check constraint on Dameng");
+						}
+					}
+				};
 				if (!eff_pk.empty()) {
 					vector<string> pk_quoted;
 					pk_quoted.reserve(eff_pk.size());
 					for (const auto &k : eff_pk) {
+						reject_create_lob_key(k);
 						pk_quoted.push_back(Identifier(k));
 					}
 					string pk_clause;
@@ -1647,6 +1725,7 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 					vector<string> uq_quoted;
 					uq_quoted.reserve(uq.keys.size());
 					for (const auto &k : uq.keys) {
+						reject_create_lob_key(k);
 						uq_quoted.push_back(Identifier(k));
 					}
 					string uq_clause;
@@ -1926,6 +2005,12 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 				if (i.constraint_keys.empty()) {
 					RejectDDL("0A000", "source_definition", "constraint keys required");
 				}
+				for (const auto &k : i.constraint_keys) {
+					if (IsDamengLOBType(col_type(i.name, k))) {
+						RejectDDL("0A000", "source_definition",
+						          "cannot use LOB column in key or check constraint on Dameng");
+					}
+				}
 				native_sql = "ALTER TABLE " + target + " ADD CONSTRAINT " + Identifier(i.constraint_name) +
 				             (i.constraint_kind == "primary_key" ? " PRIMARY KEY (" : " UNIQUE (") +
 				             quote_list(i.constraint_keys) + ")";
@@ -1973,10 +2058,20 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 							RejectDDL("0A000", "source_definition", "invalid integer check literal");
 						}
 					}
+					if (IsDamengLOBType(col_type(i.name, i.check_column))) {
+						RejectDDL("0A000", "source_definition",
+						          "cannot use LOB column in key or check constraint on Dameng");
+					}
 					native_sql = "ALTER TABLE " + target + " ADD CONSTRAINT " + Identifier(i.constraint_name) +
 					             " CHECK (" + Identifier(i.check_column) + " " + i.check_operator + " " +
 					             i.check_value + ")";
 				} else {
+					for (const auto &nd : i.check_nodes) {
+						if (!nd.column_name.empty() && IsDamengLOBType(col_type(i.name, nd.column_name))) {
+							RejectDDL("0A000", "source_definition",
+							          "cannot use LOB column in key or check constraint on Dameng");
+						}
+					}
 					native_sql = "ALTER TABLE " + target + " ADD CONSTRAINT " + Identifier(i.constraint_name) +
 					             " CHECK (" + FormatCheckNodesSQL(i.check_nodes) + ")";
 				}
@@ -2020,6 +2115,9 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 				vector<string> cols;
 				cols.reserve(i.keys.size());
 				for (idx_t idx = 0; idx < i.keys.size(); idx++) {
+					if (IsDamengLOBType(col_type(i.name, i.keys[idx]))) {
+						RejectDDL("0A000", "source_definition", "cannot index LOB column on Dameng");
+					}
 					string part = Identifier(i.keys[idx]);
 					if (idx < i.key_orders.size() && i.key_orders[idx] == "desc") {
 						part += " DESC";

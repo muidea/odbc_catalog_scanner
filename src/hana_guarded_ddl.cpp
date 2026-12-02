@@ -160,6 +160,39 @@ static bool IsSignedInt64Literal(const string &s) {
 	}
 }
 
+static bool IsCanonicalDecimalLiteral(const string &s) {
+	if (s.empty() || s.size() > 67 || s.find('\0') != string::npos) {
+		return false;
+	}
+	idx_t i = 0;
+	if (s[0] == '-') {
+		i = 1;
+		if (i >= s.size()) {
+			return false;
+		}
+	}
+	idx_t dot = s.find('.', i);
+	if (dot == string::npos || dot == i || dot + 1 >= s.size() || s.find('.', dot + 1) != string::npos) {
+		return false;
+	}
+	idx_t int_len = dot - i;
+	idx_t frac_len = s.size() - dot - 1;
+	if (int_len + frac_len > 65 || (int_len > 1 && s[i] == '0')) {
+		return false;
+	}
+	for (idx_t k = i; k < dot; k++) {
+		if (s[k] < '0' || s[k] > '9') {
+			return false;
+		}
+	}
+	for (idx_t k = dot + 1; k < s.size(); k++) {
+		if (s[k] < '0' || s[k] > '9') {
+			return false;
+		}
+	}
+	return true;
+}
+
 static string Trimmed(string s) {
 	StringUtil::Trim(s);
 	return s;
@@ -230,6 +263,7 @@ static string MapHanaDDLSQLState(SQLINTEGER native, const char *odbc_state, cons
 		return "23503";
 	case 456:
 	case 457:
+	case 677:
 		return "23514";
 	case 417:
 	case 419:
@@ -271,6 +305,7 @@ static bool IsHanaConfirmedNotExecuted(SQLINTEGER native, const string &message)
 	case 419:
 	case 456:
 	case 457:
+	case 677:
 	case 461:
 	case 462:
 		return true;
@@ -831,6 +866,12 @@ static string FormatHanaDefault(const string &kind, const string &value) {
 		}
 		return value;
 	}
+	if (kind == "decimal") {
+		if (!IsCanonicalDecimalLiteral(value)) {
+			RejectDDL("0A000", "source_definition", "invalid decimal default");
+		}
+		return value;
+	}
 	if (kind == "string") {
 		return Literal(value);
 	}
@@ -992,6 +1033,46 @@ static string MapColumnTypeHana(const DDLColumnDef &col) {
 	RejectDDL("0A000", "source_definition", "unsupported HANA column type");
 }
 
+static bool IsHanaLOBType(const string &dtype) {
+	auto upper = StringUtil::Upper(Trimmed(dtype));
+	return upper == "CLOB" || upper == "NCLOB" || upper == "BLOB";
+}
+
+static void AppendPreservedHanaDefault(string &alter_col_clause, const string &dtype, const vector<string> &c) {
+	if (c[4] != "1") {
+		return;
+	}
+	if (dtype == "NVARCHAR" || dtype == "VARCHAR" || dtype == "CHAR" || dtype == "NCHAR" || dtype == "DATE" ||
+	    dtype == "TIME" || dtype == "TIMESTAMP" || dtype == "SECONDDATE") {
+		alter_col_clause += " DEFAULT " + Literal(c[7]);
+		return;
+	}
+	string def_trim = Trimmed(c[7]);
+	if (dtype == "BOOLEAN") {
+		auto upper = StringUtil::Upper(def_trim);
+		if (upper != "TRUE" && upper != "FALSE") {
+			RejectDDL("0A000", "source_definition", "cannot preserve non-literal default during HANA alter column");
+		}
+		alter_col_clause += " DEFAULT " + upper;
+		return;
+	}
+	if (dtype == "TINYINT" || dtype == "SMALLINT" || dtype == "INTEGER" || dtype == "BIGINT") {
+		if (!IsSignedInt64Literal(def_trim)) {
+			RejectDDL("0A000", "source_definition", "cannot preserve non-literal default during HANA alter column");
+		}
+		alter_col_clause += " DEFAULT " + def_trim;
+		return;
+	}
+	if (dtype == "DECIMAL" || dtype == "REAL" || dtype == "DOUBLE") {
+		if (!IsSignedDecimalLiteral(def_trim)) {
+			RejectDDL("0A000", "source_definition", "cannot preserve non-literal default during HANA alter column");
+		}
+		alter_col_clause += " DEFAULT " + def_trim;
+		return;
+	}
+	RejectDDL("0A000", "source_definition", "cannot preserve non-literal default during HANA alter column");
+}
+
 static string ReconstructHanaColumnType(const string &dtype, const string &len_str, const string &scale_str) {
 	if (dtype == "BOOLEAN" || dtype == "TINYINT" || dtype == "SMALLINT" || dtype == "INTEGER" || dtype == "BIGINT" ||
 	    dtype == "REAL" || dtype == "DOUBLE" || dtype == "CLOB" || dtype == "NCLOB" || dtype == "BLOB" ||
@@ -1120,6 +1201,18 @@ static string FormatCheckNodeSQLRec(const vector<DDLCheckNode> &nodes, idx_t idx
 			}
 			return val;
 		}
+		if (vk == "decimal") {
+			if (!IsCanonicalDecimalLiteral(val)) {
+				RejectLocal();
+			}
+			return val;
+		}
+		if (vk == "boolean") {
+			if (val != "true" && val != "false") {
+				RejectLocal();
+			}
+			return val == "true" ? "TRUE" : "FALSE";
+		}
 		if (vk == "string") {
 			if (val.size() > 4096 || val.find('\0') != string::npos) {
 				RejectLocal();
@@ -1133,11 +1226,11 @@ static string FormatCheckNodeSQLRec(const vector<DDLCheckNode> &nodes, idx_t idx
 		if (leaves > 16 || !ValidName(nd.column_name) || !nd.children.empty() || nd.values.size() != 1) {
 			RejectLocal();
 		}
-		if (nd.value_kind == "integer") {
+		if (nd.value_kind == "integer" || nd.value_kind == "decimal") {
 			if (nd.op != "=" && nd.op != "<>" && nd.op != "<" && nd.op != ">" && nd.op != "<=" && nd.op != ">=") {
 				RejectLocal();
 			}
-		} else if (nd.value_kind == "string") {
+		} else if (nd.value_kind == "string" || nd.value_kind == "boolean") {
 			if (nd.op != "=" && nd.op != "<>") {
 				RejectLocal();
 			}
@@ -1148,8 +1241,9 @@ static string FormatCheckNodeSQLRec(const vector<DDLCheckNode> &nodes, idx_t idx
 	}
 	if (nd.kind == "in") {
 		leaves++;
-		if (leaves > 16 || !ValidName(nd.column_name) || !nd.op.empty() || !nd.children.empty() || nd.values.empty() ||
-		    nd.values.size() > 32) {
+		if (leaves > 16 || !ValidName(nd.column_name) || !nd.op.empty() || !nd.children.empty() ||
+		    (nd.value_kind != "integer" && nd.value_kind != "decimal" && nd.value_kind != "string") ||
+		    nd.values.empty() || nd.values.size() > 32) {
 			RejectLocal();
 		}
 		vector<string> vals;
@@ -1162,11 +1256,11 @@ static string FormatCheckNodeSQLRec(const vector<DDLCheckNode> &nodes, idx_t idx
 	if (nd.kind == "between") {
 		leaves++;
 		if (leaves > 16 || !ValidName(nd.column_name) || !nd.op.empty() || !nd.children.empty() ||
-		    nd.value_kind != "integer" || nd.values.size() != 2) {
+		    (nd.value_kind != "integer" && nd.value_kind != "decimal") || nd.values.size() != 2) {
 			RejectLocal();
 		}
-		return Identifier(nd.column_name) + " BETWEEN " + fmt_val("integer", nd.values[0]) + " AND " +
-		       fmt_val("integer", nd.values[1]);
+		return Identifier(nd.column_name) + " BETWEEN " + fmt_val(nd.value_kind, nd.values[0]) + " AND " +
+		       fmt_val(nd.value_kind, nd.values[1]);
 	}
 	if (nd.kind == "and" || nd.kind == "or") {
 		if (!nd.column_name.empty() || !nd.op.empty() || !nd.value_kind.empty() || !nd.values.empty() ||
@@ -1406,6 +1500,10 @@ static HanaDDLIntent ParseUnifiedIntent(const vector<Value> &inputs) {
 			}
 		} else if (def.default_kind == "integer") {
 			if (!IsSignedInt64Literal(def.default_value)) {
+				RejectLocal();
+			}
+		} else if (def.default_kind == "decimal") {
+			if (!IsCanonicalDecimalLiteral(def.default_value)) {
 				RejectLocal();
 			}
 		} else if (def.default_kind == "boolean") {
@@ -1691,10 +1789,19 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 					}
 					defs.push_back(std::move(col_def));
 				}
+				auto reject_create_lob_key = [&](const string &col_name) {
+					for (const auto &c : i.columns) {
+						if (c.name == col_name && (c.type == "text" || c.type == "bytea")) {
+							RejectDDL("0A000", "source_definition",
+							          "cannot use LOB column in key or check constraint on HANA");
+						}
+					}
+				};
 				if (!eff_pk.empty()) {
 					vector<string> pk_quoted;
 					pk_quoted.reserve(eff_pk.size());
 					for (const auto &k : eff_pk) {
+						reject_create_lob_key(k);
 						pk_quoted.push_back(Identifier(k));
 					}
 					string pk_clause;
@@ -1708,6 +1815,7 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 					vector<string> uq_quoted;
 					uq_quoted.reserve(uq.keys.size());
 					for (const auto &k : uq.keys) {
+						reject_create_lob_key(k);
 						uq_quoted.push_back(Identifier(k));
 					}
 					string uq_clause;
@@ -1841,10 +1949,10 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 					new_type = "DECIMAL(" + std::to_string(target_col.precision) + "," +
 					           std::to_string(target_col.scale) + ")";
 				}
-			} else if (dtype == "NVARCHAR") {
+			} else if (dtype == "NVARCHAR" || dtype == "VARCHAR") {
 				if (target_col.type == "varchar" && target_col.precision == 0 && target_col.scale == 0 &&
 				    target_col.length > cur_len && target_col.length <= 5000) {
-					new_type = "NVARCHAR(" + std::to_string(target_col.length) + ")";
+					new_type = dtype + "(" + std::to_string(target_col.length) + ")";
 				}
 			}
 			if (new_type.empty()) {
@@ -1852,20 +1960,7 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 			}
 			const string null_kw = c[3] == "FALSE" ? "NOT NULL" : "NULL";
 			string alter_col_clause = Identifier(i.column_name) + " " + new_type + " " + null_kw;
-			if (c[4] == "1") {
-				if (dtype == "NVARCHAR" || dtype == "VARCHAR" || dtype == "CHAR" || dtype == "NCHAR") {
-					alter_col_clause += " DEFAULT " + Literal(c[7]);
-				} else {
-					string def_trim = Trimmed(c[7]);
-					bool ok = (dtype == "SMALLINT" || dtype == "INTEGER") ? IsSignedInt64Literal(def_trim)
-					                                                      : IsSignedDecimalLiteral(def_trim);
-					if (!ok) {
-						RejectDDL("0A000", "source_definition",
-						          "cannot preserve non-literal default during HANA alter column type");
-					}
-					alter_col_clause += " DEFAULT " + def_trim;
-				}
-			}
+			AppendPreservedHanaDefault(alter_col_clause, dtype, c);
 			native_sql = "ALTER TABLE " + target + " ALTER (" + alter_col_clause + ")";
 			add_lock_table(i.name);
 		} else if (i.action == "rename_column") {
@@ -1896,6 +1991,7 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 			if ((!gen_upper.empty() && gen_upper != "NONE") || !Trimmed(c[6]).empty()) {
 				RejectDDL("0A000", "source_definition", "cannot alter identity or generated column");
 			}
+			const string dtype = StringUtil::Upper(Trimmed(c[0]));
 			const string exact_type = ReconstructHanaColumnType(c[0], c[1], c[2]);
 			const string null_kw = c[3] == "FALSE" ? "NOT NULL" : "NULL";
 			if (i.action == "drop_default") {
@@ -1919,8 +2015,9 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 					             " IS NULL") != "0") {
 						RejectDDL("23502", "source_definition", "column contains NULL values");
 					}
-					native_sql = "ALTER TABLE " + target + " ALTER (" + Identifier(i.column_name) + " " + exact_type +
-					             " NOT NULL)";
+					string alter_col_clause = Identifier(i.column_name) + " " + exact_type + " NOT NULL";
+					AppendPreservedHanaDefault(alter_col_clause, dtype, c);
+					native_sql = "ALTER TABLE " + target + " ALTER (" + alter_col_clause + ")";
 					add_lock_table(i.name);
 				}
 			} else {
@@ -1932,8 +2029,9 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 				if (c[3] == "TRUE") {
 					no_op_commit = true;
 				} else {
-					native_sql = "ALTER TABLE " + target + " ALTER (" + Identifier(i.column_name) + " " + exact_type +
-					             " NULL)";
+					string alter_col_clause = Identifier(i.column_name) + " " + exact_type + " NULL";
+					AppendPreservedHanaDefault(alter_col_clause, dtype, c);
+					native_sql = "ALTER TABLE " + target + " ALTER (" + alter_col_clause + ")";
 					add_lock_table(i.name);
 				}
 			}
@@ -1968,8 +2066,13 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 					RejectDDL("42P16", "source_definition", "multiple primary keys for table are not allowed");
 				}
 				for (const auto &k : i.constraint_keys) {
-					if (col_row(i.name, k).empty()) {
+					auto cr = col_row(i.name, k);
+					if (cr.empty()) {
 						RejectDDL("42703", "source_definition", "constraint column does not exist");
+					}
+					if (IsHanaLOBType(cr[0][0])) {
+						RejectDDL("0A000", "source_definition",
+						          "cannot use LOB column in key or check constraint on HANA");
 					}
 				}
 				native_sql = "ALTER TABLE " + target + " ADD CONSTRAINT " + Identifier(i.constraint_name) +
@@ -2032,16 +2135,28 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 							RejectDDL("0A000", "source_definition", "invalid integer check literal");
 						}
 					}
-					if (col_row(i.name, i.check_column).empty()) {
+					auto cr = col_row(i.name, i.check_column);
+					if (cr.empty()) {
 						RejectDDL("42703", "source_definition", "check column does not exist");
+					}
+					if (IsHanaLOBType(cr[0][0])) {
+						RejectDDL("0A000", "source_definition",
+						          "cannot use LOB column in key or check constraint on HANA");
 					}
 					native_sql = "ALTER TABLE " + target + " ADD CONSTRAINT " + Identifier(i.constraint_name) +
 					             " CHECK (" + Identifier(i.check_column) + " " + i.check_operator + " " +
 					             i.check_value + ")";
 				} else {
 					for (const auto &nd : i.check_nodes) {
-						if (!nd.column_name.empty() && col_row(i.name, nd.column_name).empty()) {
-							RejectDDL("42703", "source_definition", "check column does not exist");
+						if (!nd.column_name.empty()) {
+							auto cr = col_row(i.name, nd.column_name);
+							if (cr.empty()) {
+								RejectDDL("42703", "source_definition", "check column does not exist");
+							}
+							if (IsHanaLOBType(cr[0][0])) {
+								RejectDDL("0A000", "source_definition",
+								          "cannot use LOB column in key or check constraint on HANA");
+							}
 						}
 					}
 					native_sql = "ALTER TABLE " + target + " ADD CONSTRAINT " + Identifier(i.constraint_name) +
