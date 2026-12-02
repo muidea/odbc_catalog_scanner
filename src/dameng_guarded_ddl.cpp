@@ -751,6 +751,21 @@ struct DDLColumnDef {
 	string default_kind;
 	string default_value;
 	bool primary_key = false;
+	bool identity = false;
+};
+
+struct DDLUniqueConstraint {
+	string name;
+	vector<string> keys;
+};
+
+struct DDLCheckNode {
+	string kind;
+	string column_name;
+	string op;
+	string value_kind;
+	vector<string> values;
+	vector<int32_t> children;
 };
 
 struct DamengDDLIntent {
@@ -780,6 +795,11 @@ struct DamengDDLIntent {
 	bool conditional = false;
 	string primary_key_name;
 	vector<string> primary_key_keys;
+	vector<DDLUniqueConstraint> unique_constraints;
+	vector<string> key_orders;
+	string fk_on_delete;
+	string fk_on_update;
+	vector<DDLCheckNode> check_nodes;
 };
 
 static string FormatDamengDefault(const string &kind, const string &value) {
@@ -904,6 +924,12 @@ static string MapColumnTypeDameng(const DDLColumnDef &col) {
 		}
 		return "VARCHAR(" + std::to_string(col.length) + ")";
 	}
+	if (col.type == "char") {
+		if (col.length < 1 || col.length > 8188) {
+			RejectDDL("0A000", "source_definition", "unsupported Dameng CHAR length");
+		}
+		return "CHAR(" + std::to_string(col.length) + ")";
+	}
 	if (col.length != 0) {
 		RejectLocal();
 	}
@@ -956,6 +982,180 @@ static vector<string> ReadStringList(const Value &v, idx_t max_len) {
 	return out;
 }
 
+static vector<string> ReadKeyOrders(const Value &v) {
+	if (v.IsNull() || v.type().id() != LogicalTypeId::LIST) {
+		RejectLocal();
+	}
+	vector<string> out;
+	const auto &items = ListValue::GetChildren(v);
+	if (items.size() > 32) {
+		RejectLocal();
+	}
+	for (const auto &item : items) {
+		auto s = TextVal(item);
+		if (s != "asc" && s != "desc") {
+			RejectLocal();
+		}
+		out.push_back(std::move(s));
+	}
+	return out;
+}
+
+static vector<DDLCheckNode> ReadCheckNodes(const Value &v) {
+	if (v.IsNull() || v.type().id() != LogicalTypeId::LIST) {
+		RejectLocal();
+	}
+	vector<DDLCheckNode> out;
+	const auto &items = ListValue::GetChildren(v);
+	if (items.size() > 32) {
+		RejectLocal();
+	}
+	const vector<string> expected = {"kind", "column_name", "op", "value_kind", "values", "children"};
+	for (const auto &item : items) {
+		if (item.IsNull() || item.type().id() != LogicalTypeId::STRUCT) {
+			RejectLocal();
+		}
+		const auto &nt = StructType::GetChildTypes(item.type());
+		const auto &nv = StructValue::GetChildren(item);
+		if (nt.size() != expected.size()) {
+			RejectLocal();
+		}
+		for (idx_t j = 0; j < expected.size(); j++) {
+			if (nt[j].first != expected[j] || nv[j].IsNull()) {
+				RejectLocal();
+			}
+		}
+		DDLCheckNode nd;
+		nd.kind = TextVal(nv[0]);
+		nd.column_name = TextVal(nv[1]);
+		nd.op = TextVal(nv[2]);
+		nd.value_kind = TextVal(nv[3]);
+		if (nv[4].type().id() != LogicalTypeId::LIST || nv[5].type().id() != LogicalTypeId::LIST) {
+			RejectLocal();
+		}
+		const auto &vitems = ListValue::GetChildren(nv[4]);
+		if (vitems.size() > 32) {
+			RejectLocal();
+		}
+		for (const auto &vi : vitems) {
+			auto vs = TextVal(vi);
+			if (vs.size() > 4096) {
+				RejectLocal();
+			}
+			nd.values.push_back(std::move(vs));
+		}
+		const auto &citems = ListValue::GetChildren(nv[5]);
+		if (citems.size() > 16) {
+			RejectLocal();
+		}
+		for (const auto &ci : citems) {
+			nd.children.push_back(IntVal(ci));
+		}
+		out.push_back(std::move(nd));
+	}
+	return out;
+}
+
+static string FormatCheckNodeSQLRec(const vector<DDLCheckNode> &nodes, idx_t idx, int depth, vector<int> &parents,
+                                      idx_t &leaves) {
+	if (depth > 4 || idx >= nodes.size()) {
+		RejectLocal();
+	}
+	const auto &nd = nodes[idx];
+	auto fmt_val = [&](const string &vk, const string &val) -> string {
+		if (vk == "integer") {
+			if (!IsSignedInt64Literal(val)) {
+				RejectLocal();
+			}
+			return val;
+		}
+		if (vk == "string") {
+			if (val.size() > 4096 || val.find('\0') != string::npos) {
+				RejectLocal();
+			}
+			return Literal(val);
+		}
+		RejectLocal();
+	};
+	if (nd.kind == "comparison") {
+		leaves++;
+		if (leaves > 16 || !ValidName(nd.column_name) || !nd.children.empty() || nd.values.size() != 1) {
+			RejectLocal();
+		}
+		if (nd.value_kind == "integer") {
+			if (nd.op != "=" && nd.op != "<>" && nd.op != "<" && nd.op != ">" && nd.op != "<=" && nd.op != ">=") {
+				RejectLocal();
+			}
+		} else if (nd.value_kind == "string") {
+			if (nd.op != "=" && nd.op != "<>") {
+				RejectLocal();
+			}
+		} else {
+			RejectLocal();
+		}
+		return Identifier(nd.column_name) + " " + nd.op + " " + fmt_val(nd.value_kind, nd.values[0]);
+	}
+	if (nd.kind == "in") {
+		leaves++;
+		if (leaves > 16 || !ValidName(nd.column_name) || !nd.op.empty() || !nd.children.empty() || nd.values.empty() ||
+		    nd.values.size() > 32) {
+			RejectLocal();
+		}
+		vector<string> vals;
+		vals.reserve(nd.values.size());
+		for (const auto &v : nd.values) {
+			vals.push_back(fmt_val(nd.value_kind, v));
+		}
+		return Identifier(nd.column_name) + " IN (" + StringUtil::Join(vals, ",") + ")";
+	}
+	if (nd.kind == "between") {
+		leaves++;
+		if (leaves > 16 || !ValidName(nd.column_name) || !nd.op.empty() || !nd.children.empty() ||
+		    nd.value_kind != "integer" || nd.values.size() != 2) {
+			RejectLocal();
+		}
+		return Identifier(nd.column_name) + " BETWEEN " + fmt_val("integer", nd.values[0]) + " AND " +
+		       fmt_val("integer", nd.values[1]);
+	}
+	if (nd.kind == "and" || nd.kind == "or") {
+		if (!nd.column_name.empty() || !nd.op.empty() || !nd.value_kind.empty() || !nd.values.empty() ||
+		    nd.children.size() < 2 || nd.children.size() > 16) {
+			RejectLocal();
+		}
+		vector<string> parts;
+		parts.reserve(nd.children.size());
+		string joiner = nd.kind == "and" ? " AND " : " OR ";
+		for (int32_t ch : nd.children) {
+			if (ch <= static_cast<int32_t>(idx) || static_cast<idx_t>(ch) >= nodes.size() || parents[ch] != 0) {
+				RejectLocal();
+			}
+			parents[ch] = 1;
+			parts.push_back("(" + FormatCheckNodeSQLRec(nodes, static_cast<idx_t>(ch), depth + 1, parents, leaves) +
+			                ")");
+		}
+		return StringUtil::Join(parts, joiner);
+	}
+	RejectLocal();
+}
+
+static string FormatCheckNodesSQL(const vector<DDLCheckNode> &nodes) {
+	if (nodes.empty() || nodes.size() > 32) {
+		RejectLocal();
+	}
+	vector<int> parents(nodes.size(), 0);
+	idx_t leaves = 0;
+	string expr = FormatCheckNodeSQLRec(nodes, 0, 1, parents, leaves);
+	if (leaves == 0 || parents[0] != 0) {
+		RejectLocal();
+	}
+	for (idx_t k = 1; k < nodes.size(); k++) {
+		if (parents[k] != 1) {
+			RejectLocal();
+		}
+	}
+	return expr;
+}
+
 static DamengDDLIntent ParseUnifiedIntent(const vector<Value> &inputs) {
 	if (inputs.size() != 5) {
 		RejectLocal();
@@ -979,6 +1179,7 @@ static DamengDDLIntent ParseUnifiedIntent(const vector<Value> &inputs) {
 	    "constraint_name",  "constraint_kind",  "check_column",    "check_operator",   "check_value",
 	    "reference_schema", "reference_table",  "identity_mode",   "constraint_keys",  "reference_keys",
 	    "columns",          "keys",             "conditional",     "primary_key_name", "primary_key_keys",
+	    "unique_constraints", "key_orders",     "fk_on_delete",    "fk_on_update",     "check_nodes",
 	};
 	if (types.size() != expected.size()) {
 		RejectLocal();
@@ -1030,13 +1231,82 @@ static DamengDDLIntent ParseUnifiedIntent(const vector<Value> &inputs) {
 	}
 	d.primary_key_keys = ReadStringList(fields[24], 32);
 
+	if (fields[25].type().id() != LogicalTypeId::LIST) {
+		RejectLocal();
+	}
+	const auto &uq_items = ListValue::GetChildren(fields[25]);
+	if (uq_items.size() > 32) {
+		RejectLocal();
+	}
+	for (const auto &item : uq_items) {
+		if (item.IsNull() || item.type().id() != LogicalTypeId::STRUCT) {
+			RejectLocal();
+		}
+		const auto &ut = StructType::GetChildTypes(item.type());
+		const auto &uv = StructValue::GetChildren(item);
+		if (ut.size() != 2 || ut[0].first != "name" || ut[1].first != "keys" || uv[0].IsNull() || uv[1].IsNull()) {
+			RejectLocal();
+		}
+		DDLUniqueConstraint uq;
+		uq.name = TextVal(uv[0]);
+		if (!uq.name.empty() && !ValidName(uq.name)) {
+			RejectLocal();
+		}
+		uq.keys = ReadStringList(uv[1], 32);
+		if (uq.keys.empty()) {
+			RejectLocal();
+		}
+		d.unique_constraints.push_back(std::move(uq));
+	}
+	d.key_orders = ReadKeyOrders(fields[26]);
+	d.fk_on_delete = TextVal(fields[27]);
+	d.fk_on_update = TextVal(fields[28]);
+	d.check_nodes = ReadCheckNodes(fields[29]);
+
 	if (d.conditional && d.action != "create_table" && d.action != "drop_table" && d.action != "add_column" &&
 	    d.action != "drop_column" && d.action != "create_index" && d.action != "create_unique_index" &&
 	    d.action != "drop_index") {
 		RejectLocal();
 	}
-	if ((!d.primary_key_keys.empty() || !d.primary_key_name.empty()) && d.action != "create_table") {
+	if ((!d.primary_key_keys.empty() || !d.primary_key_name.empty() || !d.unique_constraints.empty()) &&
+	    d.action != "create_table") {
 		RejectLocal();
+	}
+	if (d.action != "create_index" && d.action != "create_unique_index") {
+		if (!d.key_orders.empty()) {
+			RejectLocal();
+		}
+	} else if (!d.key_orders.empty() && d.key_orders.size() != d.keys.size()) {
+		RejectLocal();
+	}
+	if (d.action != "add_constraint" && (!d.fk_on_delete.empty() || !d.fk_on_update.empty() || !d.check_nodes.empty())) {
+		RejectLocal();
+	}
+	if (d.action == "add_constraint") {
+		if (d.constraint_kind == "foreign_key") {
+			if (d.fk_on_delete.empty()) d.fk_on_delete = "no_action";
+			if (d.fk_on_update.empty()) d.fk_on_update = "no_action";
+			auto valid_dm_fk = [](const string &act) {
+				return act == "no_action" || act == "restrict" || act == "set_null" || act == "cascade";
+			};
+			if (!valid_dm_fk(d.fk_on_delete) || !valid_dm_fk(d.fk_on_update) || !d.check_nodes.empty()) {
+				RejectLocal();
+			}
+		} else if (d.constraint_kind == "check") {
+			if (!d.fk_on_delete.empty() || !d.fk_on_update.empty()) {
+				RejectLocal();
+			}
+			if (!d.check_nodes.empty()) {
+				if (!d.check_column.empty() || !d.check_operator.empty() || !d.check_value.empty()) {
+					RejectLocal();
+				}
+				FormatCheckNodesSQL(d.check_nodes);
+			}
+		} else {
+			if (!d.fk_on_delete.empty() || !d.fk_on_update.empty() || !d.check_nodes.empty()) {
+				RejectLocal();
+			}
+		}
 	}
 
 	if (fields[20].type().id() != LogicalTypeId::LIST) {
@@ -1048,15 +1318,18 @@ static DamengDDLIntent ParseUnifiedIntent(const vector<Value> &inputs) {
 	}
 	vector<string> seen_cols;
 	idx_t inline_pk_count = 0;
+	idx_t identity_count = 0;
+	string inline_pk_col;
 	for (const auto &col : cols) {
 		if (col.IsNull() || col.type().id() != LogicalTypeId::STRUCT) {
 			RejectLocal();
 		}
 		const auto &ct = StructType::GetChildTypes(col.type());
 		const auto &cv = StructValue::GetChildren(col);
-		if (ct.size() != 9 || ct[0].first != "name" || ct[1].first != "type" || ct[2].first != "length" ||
+		if (ct.size() != 10 || ct[0].first != "name" || ct[1].first != "type" || ct[2].first != "length" ||
 		    ct[3].first != "precision" || ct[4].first != "scale" || ct[5].first != "not_null" ||
-		    ct[6].first != "default_kind" || ct[7].first != "default_value" || ct[8].first != "primary_key") {
+		    ct[6].first != "default_kind" || ct[7].first != "default_value" || ct[8].first != "primary_key" ||
+		    ct[9].first != "identity") {
 			RejectLocal();
 		}
 		DDLColumnDef def;
@@ -1069,6 +1342,7 @@ static DamengDDLIntent ParseUnifiedIntent(const vector<Value> &inputs) {
 		def.default_kind = TextVal(cv[6]);
 		def.default_value = TextVal(cv[7]);
 		def.primary_key = BoolVal(cv[8]);
+		def.identity = BoolVal(cv[9]);
 		if (!ValidName(def.name) || std::find(seen_cols.begin(), seen_cols.end(), def.name) != seen_cols.end()) {
 			RejectLocal();
 		}
@@ -1090,23 +1364,35 @@ static DamengDDLIntent ParseUnifiedIntent(const vector<Value> &inputs) {
 		} else if (def.default_kind != "string") {
 			RejectLocal();
 		}
-		if (d.action == "alter_column_type" && (def.not_null || !def.default_kind.empty() || def.primary_key)) {
+		if (d.action == "alter_column_type" && (def.not_null || !def.default_kind.empty() || def.primary_key || def.identity)) {
 			RejectLocal();
 		}
-		if (d.action == "add_column" && def.primary_key) {
+		if (d.action == "add_column" && (def.primary_key || def.identity)) {
 			RejectLocal();
+		}
+		if (def.identity) {
+			if (d.action != "create_table" || !def.default_kind.empty() ||
+			    (def.type != "smallint" && def.type != "integer" && def.type != "bigint")) {
+				RejectLocal();
+			}
+			identity_count++;
 		}
 		if ((def.not_null || def.primary_key) && def.default_kind == "null") {
 			RejectLocal();
 		}
 		if (def.primary_key) {
 			inline_pk_count++;
+			inline_pk_col = def.name;
 		}
 		seen_cols.push_back(def.name);
 		d.columns.push_back(std::move(def));
 	}
-	if (inline_pk_count > 1 || (inline_pk_count > 0 && !d.primary_key_keys.empty())) {
+	if (inline_pk_count > 1 || (inline_pk_count > 0 && !d.primary_key_keys.empty()) || identity_count > 1) {
 		RejectLocal();
+	}
+	vector<string> eff_pk = d.primary_key_keys;
+	if (inline_pk_count == 1) {
+		eff_pk.push_back(inline_pk_col);
 	}
 	for (const auto &k : d.primary_key_keys) {
 		auto it = std::find_if(d.columns.begin(), d.columns.end(), [&](const DDLColumnDef &c) { return c.name == k; });
@@ -1114,8 +1400,33 @@ static DamengDDLIntent ParseUnifiedIntent(const vector<Value> &inputs) {
 			RejectLocal();
 		}
 	}
-	if (!d.primary_key_name.empty() && inline_pk_count == 0 && d.primary_key_keys.empty()) {
+	if (!d.primary_key_name.empty() && eff_pk.empty()) {
 		RejectLocal();
+	}
+	vector<string> seen_constraint_names;
+	if (!d.primary_key_name.empty()) {
+		seen_constraint_names.push_back(d.primary_key_name);
+	}
+	vector<vector<string>> seen_unique_keys;
+	for (const auto &uq : d.unique_constraints) {
+		if (!uq.name.empty()) {
+			if (std::find(seen_constraint_names.begin(), seen_constraint_names.end(), uq.name) !=
+			    seen_constraint_names.end()) {
+				RejectLocal();
+			}
+			seen_constraint_names.push_back(uq.name);
+		}
+		for (const auto &k : uq.keys) {
+			auto it = std::find_if(d.columns.begin(), d.columns.end(), [&](const DDLColumnDef &c) { return c.name == k; });
+			if (it == d.columns.end()) {
+				RejectLocal();
+			}
+		}
+		if ((!eff_pk.empty() && uq.keys == eff_pk) ||
+		    std::find(seen_unique_keys.begin(), seen_unique_keys.end(), uq.keys) != seen_unique_keys.end()) {
+			RejectLocal();
+		}
+		seen_unique_keys.push_back(uq.keys);
 	}
 	return d;
 }
@@ -1301,14 +1612,18 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 				}
 				vector<string> defs;
 				for (const auto &c : i.columns) {
-					bool eff_nn = c.not_null || c.primary_key ||
+					bool eff_nn = c.not_null || c.primary_key || c.identity ||
 					              std::find(i.primary_key_keys.begin(), i.primary_key_keys.end(), c.name) !=
 					                  i.primary_key_keys.end();
 					string col_def = Identifier(c.name) + " " + MapColumnTypeDameng(c);
-					if (!c.default_kind.empty()) {
-						col_def += " DEFAULT " + FormatDamengDefault(c.default_kind, c.default_value);
+					if (c.identity) {
+						col_def += " IDENTITY(1,1) NOT NULL";
+					} else {
+						if (!c.default_kind.empty()) {
+							col_def += " DEFAULT " + FormatDamengDefault(c.default_kind, c.default_value);
+						}
+						col_def += eff_nn ? " NOT NULL" : " NULL";
 					}
-					col_def += eff_nn ? " NOT NULL" : " NULL";
 					defs.push_back(std::move(col_def));
 				}
 				if (!eff_pk.empty()) {
@@ -1327,6 +1642,23 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 					}
 					pk_clause += "PRIMARY KEY (" + StringUtil::Join(pk_quoted, ",") + ")";
 					defs.push_back(std::move(pk_clause));
+				}
+				for (const auto &uq : i.unique_constraints) {
+					vector<string> uq_quoted;
+					uq_quoted.reserve(uq.keys.size());
+					for (const auto &k : uq.keys) {
+						uq_quoted.push_back(Identifier(k));
+					}
+					string uq_clause;
+					if (!uq.name.empty()) {
+						if (s.Scalar("SELECT CAST(COUNT(*) AS VARCHAR(20)) FROM ALL_CONSTRAINTS WHERE OWNER=" +
+						             Literal(i.schema) + " AND CONSTRAINT_NAME=" + Literal(uq.name)) != "0") {
+							RejectDDL("42710", "source_definition", "constraint name already exists");
+						}
+						uq_clause = "CONSTRAINT " + Identifier(uq.name) + " ";
+					}
+					uq_clause += "UNIQUE (" + StringUtil::Join(uq_quoted, ",") + ")";
+					defs.push_back(std::move(uq_clause));
 				}
 				native_sql = "CREATE TABLE " + target + " (" + StringUtil::Join(defs, ",") + ")";
 			}
@@ -1606,28 +1938,48 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 				if (!table_exists(i.reference_table)) {
 					RejectDDL("42P01", "source_definition", "referenced table does not exist");
 				}
+				auto map_dm_action = [](const string &act) -> string {
+					if (act.empty() || act == "no_action") return "";
+					if (act == "restrict") return "RESTRICT";
+					if (act == "set_null") return "SET NULL";
+					if (act == "cascade") return "CASCADE";
+					RejectDDL("0A000", "source_definition", "unsupported Dameng foreign key action");
+				};
+				string ref_clauses;
+				if (auto del_sql = map_dm_action(i.fk_on_delete); !del_sql.empty()) {
+					ref_clauses += " ON DELETE " + del_sql;
+				}
+				if (auto upd_sql = map_dm_action(i.fk_on_update); !upd_sql.empty()) {
+					ref_clauses += " ON UPDATE " + upd_sql;
+				}
 				native_sql = "ALTER TABLE " + target + " ADD CONSTRAINT " + Identifier(i.constraint_name) +
 				             " FOREIGN KEY (" + quote_list(i.constraint_keys) + ") REFERENCES " +
 				             Identifier(i.reference_schema) + "." + Identifier(i.reference_table) + " (" +
-				             quote_list(i.reference_keys) + ")";
+				             quote_list(i.reference_keys) + ")" + ref_clauses;
 				add_lock_table(i.name);
 				add_lock_table(i.reference_table);
 			} else if (i.constraint_kind == "check") {
-				if (i.check_column.empty() || i.check_value.empty() || i.check_value == "-") {
-					RejectDDL("0A000", "source_definition", "invalid check constraint");
-				}
-				if (i.check_operator != "=" && i.check_operator != "<>" && i.check_operator != "<" &&
-				    i.check_operator != ">" && i.check_operator != "<=" && i.check_operator != ">=") {
-					RejectDDL("0A000", "source_definition", "unsupported check operator");
-				}
-				for (idx_t idx = 0; idx < i.check_value.size(); idx++) {
-					char c = i.check_value[idx];
-					if (!((c >= '0' && c <= '9') || (idx == 0 && c == '-'))) {
-						RejectDDL("0A000", "source_definition", "invalid integer check literal");
+				if (i.check_nodes.empty()) {
+					if (i.check_column.empty() || i.check_value.empty() || i.check_value == "-") {
+						RejectDDL("0A000", "source_definition", "invalid check constraint");
 					}
+					if (i.check_operator != "=" && i.check_operator != "<>" && i.check_operator != "<" &&
+					    i.check_operator != ">" && i.check_operator != "<=" && i.check_operator != ">=") {
+						RejectDDL("0A000", "source_definition", "unsupported check operator");
+					}
+					for (idx_t idx = 0; idx < i.check_value.size(); idx++) {
+						char c = i.check_value[idx];
+						if (!((c >= '0' && c <= '9') || (idx == 0 && c == '-'))) {
+							RejectDDL("0A000", "source_definition", "invalid integer check literal");
+						}
+					}
+					native_sql = "ALTER TABLE " + target + " ADD CONSTRAINT " + Identifier(i.constraint_name) +
+					             " CHECK (" + Identifier(i.check_column) + " " + i.check_operator + " " +
+					             i.check_value + ")";
+				} else {
+					native_sql = "ALTER TABLE " + target + " ADD CONSTRAINT " + Identifier(i.constraint_name) +
+					             " CHECK (" + FormatCheckNodesSQL(i.check_nodes) + ")";
 				}
-				native_sql = "ALTER TABLE " + target + " ADD CONSTRAINT " + Identifier(i.constraint_name) + " CHECK (" +
-				             Identifier(i.check_column) + " " + i.check_operator + " " + i.check_value + ")";
 				add_lock_table(i.name);
 			} else {
 				RejectDDL("0A000", "source_definition", "unsupported constraint kind");
@@ -1666,8 +2018,13 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 			}
 			if (!source_noop) {
 				vector<string> cols;
-				for (const auto &k : i.keys) {
-					cols.push_back(Identifier(k));
+				cols.reserve(i.keys.size());
+				for (idx_t idx = 0; idx < i.keys.size(); idx++) {
+					string part = Identifier(i.keys[idx]);
+					if (idx < i.key_orders.size() && i.key_orders[idx] == "desc") {
+						part += " DESC";
+					}
+					cols.push_back(std::move(part));
 				}
 				native_sql = string(i.action == "create_unique_index" ? "CREATE UNIQUE INDEX " : "CREATE INDEX ") +
 				             Identifier(i.schema) + "." + Identifier(i.index_name) + " ON " + target + " (" +

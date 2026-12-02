@@ -671,7 +671,7 @@ static string Metadata(Session &s, const Data &d, string &stage) {
 			if (IsValidUint(c[3]))
 				result += ",\"scale\":" + c[3];
 		} else if (c[1] == "VARCHAR" || c[1] == "NVARCHAR" || c[1] == "CHAR" || c[1] == "NCHAR" || c[1] == "CLOB" ||
-		           c[1] == "NCLOB" || c[1] == "VARBINARY" || c[1] == "BLOB") {
+		           c[1] == "NCLOB" || c[1] == "BINARY" || c[1] == "VARBINARY" || c[1] == "BLOB") {
 			if (IsValidUint(c[2]))
 				result += ",\"max_length\":" + c[2];
 		}
