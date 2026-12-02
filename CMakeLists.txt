@@ -2,6 +2,13 @@ cmake_minimum_required(VERSION 3.5.0)
 set(TARGET_NAME odbc_catalog_scanner)
 project(${TARGET_NAME})
 
+# The guarded DDL translation units (db2/dameng/hana ..._guarded_ddl.cpp) use
+# C++17 if/switch init-statements. GCC and Clang default to C++17, but MSVC
+# defaults to C++14, so the standard has to be requested explicitly here.
+# Scoped to this directory so DuckDB core keeps building as C++11.
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
 # Platform-specific dependency handling (Windows and Linux)
 if(WIN32)
     # Windows: Use system ODBC SDK (odbc32.lib)
