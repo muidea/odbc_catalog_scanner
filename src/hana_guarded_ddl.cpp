@@ -9,6 +9,7 @@
 
 #include "duckdb.hpp"
 #include "guarded_odbc_source_error.hpp"
+#include "hana_default_utils.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -1049,11 +1050,11 @@ static void AppendPreservedHanaDefault(string &alter_col_clause, const string &d
 	}
 	string def_trim = Trimmed(c[7]);
 	if (dtype == "BOOLEAN") {
-		auto upper = StringUtil::Upper(def_trim);
-		if (upper != "TRUE" && upper != "FALSE") {
+		string canonical;
+		if (!NormalizeHanaBooleanDefault(def_trim, canonical)) {
 			RejectDDL("0A000", "source_definition", "cannot preserve non-literal default during HANA alter column");
 		}
-		alter_col_clause += " DEFAULT " + upper;
+		alter_col_clause += " DEFAULT " + canonical;
 		return;
 	}
 	if (dtype == "TINYINT" || dtype == "SMALLINT" || dtype == "INTEGER" || dtype == "BIGINT") {

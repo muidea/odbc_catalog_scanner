@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 #include "duckdb.hpp"
 #include "guarded_odbc_source_error.hpp"
+#include "hana_default_utils.hpp"
 #include "odbc_guarded_row_count.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
@@ -103,8 +104,10 @@ static bool IsSafeHanaDefault(const string &data_type, const string &raw) {
 	auto upper = StringUtil::Upper(s);
 	if (upper == "NULL")
 		return true;
-	if (data_type == "BOOLEAN")
-		return upper == "TRUE" || upper == "FALSE";
+	if (data_type == "BOOLEAN") {
+		string canonical;
+		return NormalizeHanaBooleanDefault(s, canonical);
+	}
 	if (data_type == "TINYINT" || data_type == "SMALLINT" || data_type == "INTEGER" || data_type == "BIGINT" ||
 	    data_type == "DECIMAL" || data_type == "REAL" || data_type == "DOUBLE") {
 		if (s.size() > 64)
