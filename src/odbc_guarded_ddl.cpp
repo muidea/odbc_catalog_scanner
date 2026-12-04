@@ -14,6 +14,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "guarded_odbc_source_error.hpp"
+#include "hana_default_utils.hpp"
 #include "odbc_dialect.hpp"
 #include "odbc_temporal_utils.hpp"
 #include "storage/odbc_catalog.hpp"
@@ -83,6 +84,367 @@ static bool IsSignedDecimalLiteral(const string &s) {
 		}
 	}
 	return seen_digit;
+}
+
+static bool IsSignedInt64Literal(const string &s) {
+	if (s.empty() || s == "-") {
+		return false;
+	}
+	idx_t i = s[0] == '-' ? 1 : 0;
+	if (i >= s.size()) {
+		return false;
+	}
+	for (; i < s.size(); i++) {
+		if (s[i] < '0' || s[i] > '9') {
+			return false;
+		}
+	}
+	try {
+		size_t pos = 0;
+		(void)std::stoll(s, &pos, 10);
+		return pos == s.size();
+	} catch (...) {
+		return false;
+	}
+}
+
+static bool IsCanonicalDecimalLiteral(const string &s) {
+	if (s.empty() || s.size() > 67 || s.find('\0') != string::npos) {
+		return false;
+	}
+	idx_t i = 0;
+	if (s[0] == '-') {
+		i = 1;
+		if (i >= s.size()) {
+			return false;
+		}
+	}
+	idx_t dot = s.find('.', i);
+	if (dot == string::npos || dot == i || dot + 1 >= s.size() || s.find('.', dot + 1) != string::npos) {
+		return false;
+	}
+	idx_t int_len = dot - i;
+	idx_t frac_len = s.size() - dot - 1;
+	if (int_len + frac_len > 65 || (int_len > 1 && s[i] == '0')) {
+		return false;
+	}
+	for (idx_t k = i; k < dot; k++) {
+		if (s[k] < '0' || s[k] > '9') {
+			return false;
+		}
+	}
+	for (idx_t k = dot + 1; k < s.size(); k++) {
+		if (s[k] < '0' || s[k] > '9') {
+			return false;
+		}
+	}
+	return true;
+}
+
+static string ValidSQLState(const string &candidate, const string &fallback) {
+	if (candidate.size() == 5) {
+		bool ok = true;
+		for (char c : candidate) {
+			if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z'))) {
+				ok = false;
+				break;
+			}
+		}
+		if (ok) {
+			return candidate;
+		}
+	}
+	return fallback;
+}
+
+static bool IsDamengLOBType(const string &raw_type) {
+	auto upper = StringUtil::Upper(Trimmed(raw_type));
+	return upper == "TEXT" || upper == "CLOB" || upper == "BLOB" || upper == "LONGVARCHAR" ||
+	       upper == "LONGVARBINARY" || upper == "IMAGE" || upper == "BFILE";
+}
+
+static bool IsHanaLOBType(const string &dtype) {
+	auto upper = StringUtil::Upper(Trimmed(dtype));
+	return upper == "CLOB" || upper == "NCLOB" || upper == "BLOB" || upper == "TEXT" || upper == "BINTEXT";
+}
+
+static bool IsDamengLockTimeout(SQLINTEGER native, const string &message) {
+	if (native == -6409 || native == -2229 || native == -6407 || native == -2670) {
+		return true;
+	}
+	auto lower = StringUtil::Lower(message);
+	return StringUtil::Contains(lower, "lock timeout") || StringUtil::Contains(lower, "lock wait") ||
+	       StringUtil::Contains(message, "锁超时");
+}
+
+static string MapDamengDDLSQLState(SQLINTEGER native, const char *odbc_state, const string &message) {
+	if (IsDamengLockTimeout(native, message)) {
+		return "55P03";
+	}
+	switch (native) {
+	case -2103:
+	case -2124:
+		return "42P07";
+	case -2106:
+		return "42P01";
+	case -2111:
+		return "42703";
+	case -2112:
+		return "42701";
+	case -2119:
+	case -2122:
+	case -2123:
+		return "42704";
+	case -2125:
+	case -2131:
+		return "42710";
+	case -6609:
+	case -2685:
+		return "23502";
+	case -6602:
+		return "23505";
+	case -6606:
+	case -6607:
+		return "23503";
+	case -6604:
+	case -6605:
+		return "23514";
+	case -5504:
+	case -5510:
+	case -5511:
+		return "42501";
+	case -708:
+	case -709:
+		return "25006";
+	default:
+		break;
+	}
+	if (odbc_state) {
+		return ValidSQLState(odbc_state, "HY000");
+	}
+	return "HY000";
+}
+
+static bool IsDamengConfirmedNotExecuted(SQLINTEGER native, const string &message) {
+	if (IsDamengLockTimeout(native, message)) {
+		return true;
+	}
+	switch (native) {
+	case -2103:
+	case -2124:
+	case -2106:
+	case -2111:
+	case -2112:
+	case -2119:
+	case -2122:
+	case -2123:
+	case -2125:
+	case -2131:
+	case -6609:
+	case -2685:
+	case -6602:
+	case -6606:
+	case -6607:
+	case -6604:
+	case -6605:
+	case -5504:
+	case -5510:
+	case -5511:
+	case -708:
+	case -709:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool IsDb2LockTimeout(SQLINTEGER native, const char *odbc_state, const string &message) {
+	if (native == -913) {
+		return true;
+	}
+	if (native == -911) {
+		auto lower = StringUtil::Lower(message);
+		if (StringUtil::Contains(lower, "reason code \"68\"") || StringUtil::Contains(lower, "reason code 68") ||
+		    StringUtil::Contains(lower, "timeout")) {
+			return true;
+		}
+		return !StringUtil::Contains(lower, "reason code \"2\"") && !StringUtil::Contains(lower, "deadlock");
+	}
+	return odbc_state && string(odbc_state) == "57033";
+}
+
+static string MapDb2DDLSQLState(SQLINTEGER native, const char *odbc_state, const string &message) {
+	if (IsDb2LockTimeout(native, odbc_state, message)) {
+		return "55P03";
+	}
+	if (native == -911) {
+		return "40P01";
+	}
+	switch (native) {
+	case -601:
+		return "42P07";
+	case -204:
+		if (odbc_state && string(odbc_state) == "42S02") {
+			return "42P01";
+		}
+		return "42704";
+	case -205:
+	case -206:
+		return "42703";
+	case -612:
+		return "42701";
+	case -542:
+		return "42831";
+	case -573:
+		return "42830";
+	case -624:
+		return "42P16";
+	case -803:
+		return "23505";
+	case -530:
+	case -531:
+	case -532:
+		return "23503";
+	case -544:
+	case -545:
+		return "23514";
+	case -407:
+	case -193:
+		return "23502";
+	case -551:
+	case -552:
+		return "42501";
+	case -668:
+		return "57007";
+	case -669:
+	case -750:
+	case -20356:
+		return "2BP01";
+	case -428:
+		return "25001";
+	default:
+		break;
+	}
+	if (odbc_state) {
+		return ValidSQLState(odbc_state, "HY000");
+	}
+	return "HY000";
+}
+
+static bool IsDb2TruncateConfirmedNotExecuted(SQLINTEGER native, const char *odbc_state, const string &message) {
+	if (IsDb2LockTimeout(native, odbc_state, message)) {
+		return true;
+	}
+	switch (native) {
+	case -20356:
+	case -668:
+	case -428:
+	case -551:
+	case -552:
+	case -204:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool IsHanaLockTimeout(SQLINTEGER native, const string &message) {
+	if (native == 131 || native == 146) {
+		return true;
+	}
+	auto lower = StringUtil::Lower(message);
+	return StringUtil::Contains(lower, "lock wait time") || StringUtil::Contains(lower, "lock-wait time") ||
+	       StringUtil::Contains(lower, "nowait");
+}
+
+static string MapHanaDDLSQLState(SQLINTEGER native, const char *odbc_state, const string &message) {
+	if (IsHanaLockTimeout(native, message)) {
+		return "55P03";
+	}
+	if (native == 133) {
+		return "40P01";
+	}
+	if (native == 7) {
+		auto lower = StringUtil::Lower(message);
+		if (StringUtil::Contains(lower, "null value exists")) {
+			return "23502";
+		}
+		if (StringUtil::Contains(lower, "foreign key") || StringUtil::Contains(lower, "referenced table")) {
+			return "2BP01";
+		}
+		return "0A000";
+	}
+	switch (native) {
+	case 288:
+	case 289:
+	case 290:
+		return "42P07";
+	case 259:
+		return "42P01";
+	case 260:
+		return "42703";
+	case 261:
+	case 397:
+		return "42704";
+	case 308:
+		return "42701";
+	case 301:
+		return "23505";
+	case 287:
+		return "23502";
+	case 461:
+	case 462:
+		return "23503";
+	case 456:
+	case 457:
+	case 677:
+		return "23514";
+	case 417:
+	case 419:
+		return "2BP01";
+	case 258:
+		return "42501";
+	default:
+		break;
+	}
+	if (odbc_state) {
+		return ValidSQLState(odbc_state, "HY000");
+	}
+	return "HY000";
+}
+
+static bool IsHanaConfirmedNotExecuted(SQLINTEGER native, const string &message) {
+	if (IsHanaLockTimeout(native, message)) {
+		return true;
+	}
+	switch (native) {
+	case 7:
+	case 133:
+	case 257:
+	case 258:
+	case 259:
+	case 260:
+	case 261:
+	case 267:
+	case 287:
+	case 288:
+	case 289:
+	case 290:
+	case 301:
+	case 308:
+	case 318:
+	case 397:
+	case 417:
+	case 419:
+	case 456:
+	case 457:
+	case 677:
+	case 461:
+	case 462:
+		return true;
+	default:
+		return false;
+	}
 }
 
 static string Quote(const string &s) {
@@ -269,12 +631,73 @@ static string DefaultLiteralSQL(ODBCDialect dialect, const string &kind, const s
 		return "NULL";
 	if (kind == "integer" && SimpleIntLiteral(value))
 		return value;
+	if (kind == "decimal" && IsCanonicalDecimalLiteral(value))
+		return value;
 	if (kind == "boolean" && (value == "true" || value == "false"))
 		return dialect == ODBCDialect::DAMENG ? (value == "true" ? "1" : "0") : (value == "true" ? "TRUE" : "FALSE");
 	if (kind == "string" && value.size() <= 4096 && value.find('\0') == string::npos)
 		return Literal(value);
 	throw BinderException("DDL default literal is unsupported");
 }
+
+static void AppendPreservedHanaDefault(string &alter_col_clause, const string &dtype, const vector<string> &c) {
+	if (c[4] != "1") {
+		return;
+	}
+	if (dtype == "NVARCHAR" || dtype == "VARCHAR" || dtype == "CHAR" || dtype == "NCHAR" || dtype == "DATE" ||
+	    dtype == "TIME" || dtype == "TIMESTAMP" || dtype == "SECONDDATE") {
+		alter_col_clause += " DEFAULT " + Literal(c[7]);
+		return;
+	}
+	string def_trim = Trimmed(c[7]);
+	if (dtype == "BOOLEAN") {
+		string canonical;
+		if (!NormalizeHanaBooleanDefault(def_trim, canonical)) {
+			RejectGuard("0A000", "source_definition", "cannot preserve non-literal default during HANA alter column");
+		}
+		alter_col_clause += " DEFAULT " + canonical;
+		return;
+	}
+	if (dtype == "TINYINT" || dtype == "SMALLINT" || dtype == "INTEGER" || dtype == "BIGINT") {
+		if (!IsSignedInt64Literal(def_trim)) {
+			RejectGuard("0A000", "source_definition", "cannot preserve non-literal default during HANA alter column");
+		}
+		alter_col_clause += " DEFAULT " + def_trim;
+		return;
+	}
+	if (dtype == "DECIMAL" || dtype == "REAL" || dtype == "DOUBLE") {
+		if (!IsSignedDecimalLiteral(def_trim)) {
+			RejectGuard("0A000", "source_definition", "cannot preserve non-literal default during HANA alter column");
+		}
+		alter_col_clause += " DEFAULT " + def_trim;
+		return;
+	}
+	RejectGuard("0A000", "source_definition", "cannot preserve non-literal default during HANA alter column");
+}
+
+struct DDLCheckNode {
+	string kind;
+	string column_name;
+	string op;
+	string value_kind;
+	vector<string> values;
+	vector<int32_t> children;
+};
+
+struct DDLConstraintSpec {
+	string name;
+	string kind;
+	vector<string> columns;
+	string reference_schema;
+	string reference_table;
+	vector<string> reference_columns;
+	string check_column;
+	string check_operator;
+	string check_value;
+	string on_delete;
+	string on_update;
+	vector<DDLCheckNode> check_nodes;
+};
 
 struct DDLColumnSpec {
 	string name;
@@ -286,6 +709,7 @@ struct DDLColumnSpec {
 	bool not_null = false;
 	bool primary_key = false;
 	bool unique = false;
+	bool identity = false;
 	string default_kind;
 	string default_value;
 };
@@ -295,10 +719,12 @@ struct DDLIntent {
 	bool conditional = false;
 	string database, schema, operation, action, name, index, owner, new_name, column_name, query_sql, sql;
 	vector<DDLColumnSpec> column_specs;
-	vector<string> columns, constraints, keys;
+	vector<DDLConstraintSpec> constraint_specs;
+	vector<string> columns, constraints, keys, key_orders;
 	string default_kind, default_value, constraint_name, constraint_kind, check_column, check_operator, check_value,
-	    reference_schema, reference_table, identity_mode;
+	    reference_schema, reference_table, identity_mode, fk_on_delete, fk_on_update;
 	vector<string> constraint_keys, reference_keys;
+	vector<DDLCheckNode> check_nodes;
 
 	static bool Name(const string &s) {
 		return !s.empty() && s.size() <= 128 && s.find('\0') == string::npos;
@@ -306,7 +732,175 @@ struct DDLIntent {
 	static string Text(const Value &v) {
 		if (v.IsNull() || v.type().id() != LogicalTypeId::VARCHAR)
 			throw BinderException("DDL structured input is invalid");
-		return v.GetValue<string>();
+		auto s = v.GetValue<string>();
+		if (s.find('\0') != string::npos)
+			throw BinderException("DDL structured input is invalid");
+		return s;
+	}
+	static int32_t Int(const Value &v) {
+		if (v.IsNull() || v.type().id() != LogicalTypeId::INTEGER)
+			throw BinderException("DDL structured integer is invalid");
+		return v.GetValue<int32_t>();
+	}
+	static vector<string> ReadKeyOrders(const Value &v) {
+		if (v.IsNull() || v.type().id() != LogicalTypeId::LIST)
+			throw BinderException("DDL key_orders is invalid");
+		vector<string> out;
+		const auto &items = ListValue::GetChildren(v);
+		if (items.size() > 32)
+			throw BinderException("DDL key_orders bound exceeded");
+		for (const auto &item : items) {
+			auto s = Text(item);
+			if (s != "asc" && s != "desc")
+				throw BinderException("DDL key_orders value is invalid");
+			out.push_back(std::move(s));
+		}
+		return out;
+	}
+	static vector<DDLCheckNode> ReadCheckNodes(const Value &v) {
+		if (v.IsNull() || v.type().id() != LogicalTypeId::LIST)
+			throw BinderException("DDL check_nodes is invalid");
+		vector<DDLCheckNode> out;
+		const auto &items = ListValue::GetChildren(v);
+		if (items.size() > 32)
+			throw BinderException("DDL check_nodes bound exceeded");
+		const vector<string> expected = {"kind", "column_name", "op", "value_kind", "values", "children"};
+		for (const auto &item : items) {
+			if (item.IsNull() || item.type().id() != LogicalTypeId::STRUCT)
+				throw BinderException("DDL check node is invalid");
+			const auto &nt = StructType::GetChildTypes(item.type());
+			const auto &nv = StructValue::GetChildren(item);
+			if (nt.size() != expected.size())
+				throw BinderException("DDL check node fields are invalid");
+			for (idx_t j = 0; j < expected.size(); j++) {
+				if (nt[j].first != expected[j] || nv[j].IsNull())
+					throw BinderException("DDL check node fields are invalid");
+			}
+			DDLCheckNode nd;
+			nd.kind = Text(nv[0]);
+			nd.column_name = Text(nv[1]);
+			nd.op = Text(nv[2]);
+			nd.value_kind = Text(nv[3]);
+			if (nv[4].type().id() != LogicalTypeId::LIST || nv[5].type().id() != LogicalTypeId::LIST)
+				throw BinderException("DDL check node lists are invalid");
+			const auto &vitems = ListValue::GetChildren(nv[4]);
+			if (vitems.size() > 32)
+				throw BinderException("DDL check node values bound exceeded");
+			for (const auto &vi : vitems) {
+				auto vs = Text(vi);
+				if (vs.size() > 4096)
+					throw BinderException("DDL check node value length exceeded");
+				nd.values.push_back(std::move(vs));
+			}
+			const auto &citems = ListValue::GetChildren(nv[5]);
+			if (citems.size() > 16)
+				throw BinderException("DDL check node children bound exceeded");
+			for (const auto &ci : citems) {
+				nd.children.push_back(Int(ci));
+			}
+			out.push_back(std::move(nd));
+		}
+		return out;
+	}
+	static string FormatCheckNodeSQLRec(ODBCDialect dialect, const vector<DDLCheckNode> &nodes, idx_t idx, int depth,
+	                                      vector<int> &parents, idx_t &leaves) {
+		if (depth > 4 || idx >= nodes.size())
+			throw BinderException("DDL check_nodes structure is invalid");
+		const auto &nd = nodes[idx];
+		auto fmt_val = [&](const string &vk, const string &val) -> string {
+			if (vk == "integer") {
+				if (!IsSignedInt64Literal(val))
+					throw BinderException("DDL check_nodes integer literal is invalid");
+				return val;
+			}
+			if (vk == "decimal") {
+				if (!IsCanonicalDecimalLiteral(val))
+					throw BinderException("DDL check_nodes decimal literal is invalid");
+				return val;
+			}
+			if (vk == "boolean") {
+				if (val != "true" && val != "false")
+					throw BinderException("DDL check_nodes boolean literal is invalid");
+				if (dialect == ODBCDialect::DAMENG)
+					return val == "true" ? "1" : "0";
+				if (dialect == ODBCDialect::DB2)
+					return val == "true" ? "CAST(1 AS BOOLEAN)" : "CAST(0 AS BOOLEAN)";
+				return val == "true" ? "TRUE" : "FALSE";
+			}
+			if (vk == "string") {
+				if (val.size() > 4096 || val.find('\0') != string::npos)
+					throw BinderException("DDL check_nodes string literal is invalid");
+				return Literal(val);
+			}
+			throw BinderException("DDL check_nodes value_kind is unsupported");
+		};
+		if (nd.kind == "comparison") {
+			leaves++;
+			if (leaves > 16 || !Name(nd.column_name) || !nd.children.empty() || nd.values.size() != 1)
+				throw BinderException("DDL check_nodes comparison node is invalid");
+			if (nd.value_kind == "integer" || nd.value_kind == "decimal") {
+				if (nd.op != "=" && nd.op != "<>" && nd.op != "<" && nd.op != ">" && nd.op != "<=" && nd.op != ">=")
+					throw BinderException("DDL check_nodes comparison operator is unsupported");
+			} else if (nd.value_kind == "string" || nd.value_kind == "boolean") {
+				if (nd.op != "=" && nd.op != "<>")
+					throw BinderException("DDL check_nodes comparison operator is unsupported");
+			} else {
+				throw BinderException("DDL check_nodes comparison value_kind is unsupported");
+			}
+			return Quote(nd.column_name) + " " + nd.op + " " + fmt_val(nd.value_kind, nd.values[0]);
+		}
+		if (nd.kind == "in") {
+			leaves++;
+			if (leaves > 16 || !Name(nd.column_name) || !nd.op.empty() || !nd.children.empty() ||
+			    (nd.value_kind != "integer" && nd.value_kind != "decimal" && nd.value_kind != "string") ||
+			    nd.values.empty() || nd.values.size() > 32)
+				throw BinderException("DDL check_nodes IN node is invalid");
+			vector<string> vals;
+			vals.reserve(nd.values.size());
+			for (const auto &v : nd.values)
+				vals.push_back(fmt_val(nd.value_kind, v));
+			return Quote(nd.column_name) + " IN (" + StringUtil::Join(vals, ",") + ")";
+		}
+		if (nd.kind == "between") {
+			leaves++;
+			if (leaves > 16 || !Name(nd.column_name) || !nd.op.empty() || !nd.children.empty() ||
+			    (nd.value_kind != "integer" && nd.value_kind != "decimal") || nd.values.size() != 2)
+				throw BinderException("DDL check_nodes BETWEEN node is invalid");
+			return Quote(nd.column_name) + " BETWEEN " + fmt_val(nd.value_kind, nd.values[0]) + " AND " +
+			       fmt_val(nd.value_kind, nd.values[1]);
+		}
+		if (nd.kind == "and" || nd.kind == "or") {
+			if (!nd.column_name.empty() || !nd.op.empty() || !nd.value_kind.empty() || !nd.values.empty() ||
+			    nd.children.size() < 2 || nd.children.size() > 16)
+				throw BinderException("DDL check_nodes logical node is invalid");
+			vector<string> parts;
+			parts.reserve(nd.children.size());
+			string joiner = nd.kind == "and" ? " AND " : " OR ";
+			for (int32_t ch : nd.children) {
+				if (ch <= static_cast<int32_t>(idx) || static_cast<idx_t>(ch) >= nodes.size() || parents[ch] != 0)
+					throw BinderException("DDL check_nodes graph is invalid");
+				parents[ch] = 1;
+				parts.push_back(
+				    "(" + FormatCheckNodeSQLRec(dialect, nodes, static_cast<idx_t>(ch), depth + 1, parents, leaves) +
+				    ")");
+			}
+			return StringUtil::Join(parts, joiner);
+		}
+		throw BinderException("DDL check_nodes kind is unsupported");
+	}
+	static string FormatCheckNodesSQL(ODBCDialect dialect, const vector<DDLCheckNode> &nodes) {
+		if (nodes.empty() || nodes.size() > 32)
+			throw BinderException("DDL check_nodes is invalid");
+		vector<int> parents(nodes.size(), 0);
+		idx_t leaves = 0;
+		string expr = FormatCheckNodeSQLRec(dialect, nodes, 0, 1, parents, leaves);
+		if (leaves == 0 || parents[0] != 0)
+			throw BinderException("DDL check_nodes has no root leaves");
+		for (idx_t k = 1; k < nodes.size(); k++) {
+			if (parents[k] != 1)
+				throw BinderException("DDL check_nodes has disconnected nodes");
+		}
+		return expr;
 	}
 	static string ColumnType(ODBCDialect dialect, const string &type, int32_t length, int32_t precision,
 	                         int32_t scale, bool v5) {
@@ -335,6 +929,12 @@ struct DDLIntent {
 			int max_v = dialect == ODBCDialect::DB2 ? 32672 : (dialect == ODBCDialect::HANA ? 5000 : 8188);
 			if (type == "varchar" && length >= 1 && length <= max_v) {
 				return string(dialect == ODBCDialect::HANA ? "NVARCHAR(" : "VARCHAR(") + std::to_string(length) + ")";
+			}
+			if (type == "char") {
+				int max_c = dialect == ODBCDialect::DB2 ? 255 : (dialect == ODBCDialect::HANA ? 5000 : 8188);
+				if (length < 1 || length > max_c)
+					throw BinderException("ODBC DDL column CHAR length is unsupported");
+				return string(dialect == ODBCDialect::HANA ? "NCHAR(" : "CHAR(") + std::to_string(length) + ")";
 			}
 			if (length)
 				throw BinderException("ODBC DDL unexpected column length");
@@ -421,6 +1021,11 @@ struct DDLIntent {
 		}
 		names.push_back("columns");
 		names.push_back("keys");
+		bool has_key_orders = false;
+		if (contract == 6 && types.size() == names.size() + 1 && types.back().first == "key_orders") {
+			has_key_orders = true;
+			names.push_back("key_orders");
+		}
 		if (types.size() != names.size())
 			throw BinderException("DDL fields are invalid");
 		for (idx_t i = 0; i < names.size(); i++)
@@ -429,10 +1034,15 @@ struct DDLIntent {
 		if (Text(fields[1]) != "EXECUTION_NAME")
 			throw BinderException("DDL contract is unavailable");
 		d.action = Text(fields[2]);
-		if (contract == 6 && d.action != "create_table" && d.action != "add_column" && d.action != "create_table_as")
+		if (contract == 6 && d.action != "create_table" && d.action != "add_column" && d.action != "create_table_as" &&
+		    d.action != "create_index" && d.action != "create_unique_index" && d.action != "add_constraint" &&
+		    d.action != "set_default")
 			throw BinderException("DDL action requires a different contract");
 		if (contract != 6 && d.action == "create_table_as")
 			throw BinderException("DDL action requires contract v6");
+		if (has_key_orders) {
+			d.key_orders = ReadKeyOrders(fields.back());
+		}
 		d.name = Text(fields[3]);
 		d.index = Text(fields[4]);
 		d.owner = Text(fields[5]);
@@ -473,9 +1083,10 @@ struct DDLIntent {
 		}
 		auto constraint_clause = [&](const string &kind, const vector<string> &ck, const string &rs, const string &rt,
 		                             const vector<string> &rk, const string &col, const string &op,
-		                             const string &val) {
+		                             const string &val, const string &on_del, const string &on_upd,
+		                             const vector<DDLCheckNode> &cnodes) {
 			if (kind == "primary_key" || kind == "unique") {
-				if (ck.empty() || ck.size() > 32)
+				if (ck.empty() || ck.size() > 32 || !on_del.empty() || !on_upd.empty() || !cnodes.empty())
 					throw BinderException("DDL constraint keys are invalid");
 				vector<string> ks;
 				for (auto &k : ck)
@@ -483,21 +1094,60 @@ struct DDLIntent {
 				return string(kind == "primary_key" ? "PRIMARY KEY (" : "UNIQUE (") + StringUtil::Join(ks, ",") + ")";
 			}
 			if (kind == "foreign_key") {
-				if (ck.empty() || ck.size() != rk.size() || !Name(rs) || !Name(rt))
+				if (ck.empty() || ck.size() != rk.size() || !Name(rs) || !Name(rt) || !cnodes.empty())
 					throw BinderException("DDL foreign key options are invalid");
+				string eff_del = on_del.empty() ? "no_action" : on_del;
+				string eff_upd = on_upd.empty() ? "no_action" : on_upd;
+				auto valid_fk_action = [](const string &act) {
+					return act == "no_action" || act == "restrict" || act == "set_null" || act == "cascade";
+				};
+				if (!valid_fk_action(eff_del) || !valid_fk_action(eff_upd))
+					throw BinderException("DDL foreign key action is unsupported");
+				if (dialect == ODBCDialect::DB2 && eff_upd != "no_action" && eff_upd != "restrict")
+					throw BinderException("Db2 foreign key ON UPDATE action is unsupported");
+				auto map_fk_sql = [](const string &act) -> string {
+					if (act == "restrict")
+						return "RESTRICT";
+					if (act == "set_null")
+						return "SET NULL";
+					if (act == "cascade")
+						return "CASCADE";
+					return "";
+				};
+				string ref_clauses;
+				string del_sql = map_fk_sql(eff_del);
+				string upd_sql = map_fk_sql(eff_upd);
+				if (dialect == ODBCDialect::HANA) {
+					if (!upd_sql.empty())
+						ref_clauses += " ON UPDATE " + upd_sql;
+					if (!del_sql.empty())
+						ref_clauses += " ON DELETE " + del_sql;
+				} else {
+					if (!del_sql.empty())
+						ref_clauses += " ON DELETE " + del_sql;
+					if (!upd_sql.empty())
+						ref_clauses += " ON UPDATE " + upd_sql;
+				}
 				vector<string> cqs, rqs;
 				for (auto &k : ck)
 					cqs.push_back(Quote(k));
 				for (auto &k : rk)
 					rqs.push_back(Quote(k));
 				return "FOREIGN KEY (" + StringUtil::Join(cqs, ",") + ") REFERENCES " + Quote(rs) + "." + Quote(rt) +
-				       " (" + StringUtil::Join(rqs, ",") + ")";
+				       " (" + StringUtil::Join(rqs, ",") + ")" + ref_clauses;
 			}
 			if (kind == "check") {
-				if (!Name(col) || !SimpleIntLiteral(val) ||
-				    (op != "=" && op != "<>" && op != "<" && op != ">" && op != "<=" && op != ">="))
-					throw BinderException("DDL check constraint is unsupported");
-				return "CHECK (" + Quote(col) + " " + op + " " + val + ")";
+				if (!on_del.empty() || !on_upd.empty())
+					throw BinderException("DDL check constraint must not set foreign key actions");
+				if (cnodes.empty()) {
+					if (!Name(col) || !SimpleIntLiteral(val) ||
+					    (op != "=" && op != "<>" && op != "<" && op != ">" && op != "<=" && op != ">="))
+						throw BinderException("DDL check constraint is unsupported");
+					return "CHECK (" + Quote(col) + " " + op + " " + val + ")";
+				}
+				if (!col.empty() || !op.empty() || !val.empty())
+					throw BinderException("DDL check constraint cannot mix legacy check fields with check_nodes");
+				return "CHECK (" + FormatCheckNodesSQL(dialect, cnodes) + ")";
 			}
 			throw BinderException("DDL constraint kind is unsupported");
 		};
@@ -510,6 +1160,10 @@ struct DDLIntent {
 			const auto &cons = ListValue::GetChildren(fields[idx++]);
 			if (cons.size() > 64)
 				throw BinderException("DDL constraint bound exceeded");
+			if (d.action != "create_table" && d.action != "add_constraint" && !cons.empty())
+				throw BinderException("DDL constraints are invalid for this action");
+			if (d.action == "add_constraint" && cons.size() != 1)
+				throw BinderException("DDL v6 add_constraint requires exactly one constraint");
 			for (auto &c : cons) {
 				if (c.IsNull() || c.type().id() != LogicalTypeId::STRUCT)
 					throw BinderException("DDL constraint definition is invalid");
@@ -518,11 +1172,21 @@ struct DDLIntent {
 				const vector<string> cnames = {"name",             "kind",            "columns",
 				                               "reference_schema", "reference_table", "reference_columns",
 				                               "check_column",     "check_operator",  "check_value"};
-				if (ct.size() != cnames.size())
+				if (ct.size() != 9 && ct.size() != 12)
 					throw BinderException("DDL constraint fields are invalid");
 				for (idx_t j = 0; j < cnames.size(); j++)
 					if (ct[j].first != cnames[j] || cv[j].IsNull())
 						throw BinderException("DDL constraint fields are invalid");
+				string on_del, on_upd;
+				vector<DDLCheckNode> cnodes;
+				if (ct.size() == 12) {
+					if (ct[9].first != "on_delete" || ct[10].first != "on_update" || ct[11].first != "check_nodes" ||
+					    cv[9].IsNull() || cv[10].IsNull() || cv[11].IsNull())
+						throw BinderException("DDL constraint fields are invalid");
+					on_del = Text(cv[9]);
+					on_upd = Text(cv[10]);
+					cnodes = ReadCheckNodes(cv[11]);
+				}
 				string cname = Text(cv[0]), kind = Text(cv[1]);
 				if (!cname.empty() && !Name(cname))
 					throw BinderException("DDL constraint name is invalid");
@@ -545,8 +1209,38 @@ struct DDLIntent {
 				string rs = Text(cv[3]), rt = Text(cv[4]);
 				if (kind == "foreign_key" && rs != d.schema)
 					throw BinderException("DDL foreign key schema must match source schema");
-				auto clause = constraint_clause(kind, ck, rs, rt, rk, Text(cv[6]), Text(cv[7]), Text(cv[8]));
-				d.constraints.push_back(cname.empty() ? clause : "CONSTRAINT " + Quote(cname) + " " + clause);
+				string cc = Text(cv[6]), co = Text(cv[7]), cv_str = Text(cv[8]);
+				auto clause = constraint_clause(kind, ck, rs, rt, rk, cc, co, cv_str, on_del, on_upd, cnodes);
+				if (d.action == "add_constraint") {
+					d.constraint_name = cname;
+					d.constraint_kind = kind;
+					d.constraint_keys = std::move(ck);
+					d.reference_schema = std::move(rs);
+					d.reference_table = std::move(rt);
+					d.reference_keys = std::move(rk);
+					d.check_column = std::move(cc);
+					d.check_operator = std::move(co);
+					d.check_value = std::move(cv_str);
+					d.fk_on_delete = std::move(on_del);
+					d.fk_on_update = std::move(on_upd);
+					d.check_nodes = std::move(cnodes);
+				} else {
+					DDLConstraintSpec cspec;
+					cspec.name = cname;
+					cspec.kind = kind;
+					cspec.columns = std::move(ck);
+					cspec.reference_schema = std::move(rs);
+					cspec.reference_table = std::move(rt);
+					cspec.reference_columns = std::move(rk);
+					cspec.check_column = std::move(cc);
+					cspec.check_operator = std::move(co);
+					cspec.check_value = std::move(cv_str);
+					cspec.on_delete = std::move(on_del);
+					cspec.on_update = std::move(on_upd);
+					cspec.check_nodes = std::move(cnodes);
+					d.constraint_specs.push_back(std::move(cspec));
+					d.constraints.push_back(cname.empty() ? clause : "CONSTRAINT " + Quote(cname) + " " + clause);
+				}
 			}
 		}
 		if (fields[idx].type().id() != LogicalTypeId::LIST || fields[idx + 1].type().id() != LogicalTypeId::LIST)
@@ -556,14 +1250,22 @@ struct DDLIntent {
 		if (cols.size() > 256 || keys.size() > 32)
 			throw BinderException("DDL payload bound exceeded");
 		vector<string> seen;
+		idx_t identity_count = 0;
 		for (auto &col : cols) {
 			if (col.IsNull() || col.type().id() != LogicalTypeId::STRUCT)
 				throw BinderException("DDL column definition is invalid");
 			const auto &ct = StructType::GetChildTypes(col.type());
 			const auto &cv = StructValue::GetChildren(col);
-			idx_t expected_fields = contract == 6 ? 10 : (contract == 5 ? 5 : 3);
-			if (ct.size() != expected_fields || ct[0].first != "name" || ct[1].first != "type" ||
-			    ct[2].first != "length" || cv[2].IsNull() || cv[2].type().id() != LogicalTypeId::INTEGER)
+			if (contract == 6) {
+				if (ct.size() != 10 && ct.size() != 11)
+					throw BinderException("DDL column fields are invalid");
+			} else {
+				idx_t expected_fields = contract == 5 ? 5 : 3;
+				if (ct.size() != expected_fields)
+					throw BinderException("DDL column fields are invalid");
+			}
+			if (ct[0].first != "name" || ct[1].first != "type" || ct[2].first != "length" || cv[2].IsNull() ||
+			    cv[2].type().id() != LogicalTypeId::INTEGER)
 				throw BinderException("DDL column fields are invalid");
 			DDLColumnSpec spec;
 			spec.name = Text(cv[0]);
@@ -579,7 +1281,11 @@ struct DDLIntent {
 				spec.precision = cv[3].GetValue<int32_t>();
 				spec.scale = cv[4].GetValue<int32_t>();
 			}
-			spec.native_type = ColumnType(dialect, spec.type, spec.length, spec.precision, spec.scale, contract >= 5);
+			if (!(contract == 6 && d.action == "set_default" && spec.type.empty())) {
+				spec.native_type = ColumnType(dialect, spec.type, spec.length, spec.precision, spec.scale, contract >= 5);
+			} else if (spec.length != 0 || spec.precision != 0 || spec.scale != 0) {
+				throw BinderException("DDL set_default column modifiers are invalid");
+			}
 			string extra;
 			if (contract == 6) {
 				if (ct[5].first != "not_null" || ct[6].first != "default_kind" || ct[7].first != "default_value" ||
@@ -592,14 +1298,46 @@ struct DDLIntent {
 				spec.default_value = Text(cv[7]);
 				spec.primary_key = cv[8].GetValue<bool>();
 				spec.unique = cv[9].GetValue<bool>();
+				if (ct.size() == 11) {
+					if (ct[10].first != "identity" || cv[10].IsNull() || cv[10].type().id() != LogicalTypeId::BOOLEAN)
+						throw BinderException("DDL v6 column identity modifier is invalid");
+					spec.identity = cv[10].GetValue<bool>();
+				}
+				if (spec.identity) {
+					if (d.action != "create_table" || !spec.default_kind.empty() ||
+					    (spec.type != "smallint" && spec.type != "integer" && spec.type != "bigint"))
+						throw BinderException("DDL identity column definition is invalid");
+					identity_count++;
+					if (identity_count > 1)
+						throw BinderException("DDL table may contain at most one identity column");
+				}
 				if (!spec.default_kind.empty()) {
-					if ((spec.not_null || spec.primary_key) && spec.default_kind == "null")
+					if ((spec.not_null || spec.primary_key || spec.identity) && spec.default_kind == "null")
 						throw BinderException("DDL NOT NULL column cannot default to NULL");
 				} else if (!spec.default_value.empty()) {
 					throw BinderException("DDL column default kind is missing");
 				}
-				if (dialect == ODBCDialect::DB2) {
-					if (spec.not_null || spec.primary_key)
+				bool in_table_pk = false;
+				for (const auto &cs : d.constraint_specs) {
+					if (cs.kind == "primary_key" &&
+					    std::find(cs.columns.begin(), cs.columns.end(), spec.name) != cs.columns.end()) {
+						in_table_pk = true;
+						break;
+					}
+				}
+				if (spec.identity) {
+					if (dialect == ODBCDialect::DB2)
+						extra += " NOT NULL GENERATED BY DEFAULT AS IDENTITY";
+					else if (dialect == ODBCDialect::DAMENG)
+						extra += " IDENTITY(1,1) NOT NULL";
+					else
+						extra += " GENERATED BY DEFAULT AS IDENTITY";
+					if (spec.primary_key)
+						extra += " PRIMARY KEY";
+					if (spec.unique)
+						extra += " UNIQUE";
+				} else if (dialect == ODBCDialect::DB2) {
+					if (spec.not_null || spec.primary_key || in_table_pk)
 						extra += " NOT NULL";
 					if (!spec.default_kind.empty())
 						extra += " DEFAULT " + DefaultLiteralSQL(dialect, spec.default_kind, spec.default_value);
@@ -618,8 +1356,19 @@ struct DDLIntent {
 						extra += " UNIQUE";
 				}
 			}
-			d.columns.push_back(Quote(spec.name) + " " + spec.native_type + extra);
+			if (d.action != "set_default") {
+				d.columns.push_back(Quote(spec.name) + " " + spec.native_type + extra);
+			}
 			d.column_specs.push_back(std::move(spec));
+		}
+		if (contract == 6 && d.action == "set_default") {
+			if (d.column_specs.size() != 1 || d.column_name.empty() || d.column_specs[0].name != d.column_name ||
+			    d.column_specs[0].not_null || d.column_specs[0].primary_key || d.column_specs[0].unique ||
+			    d.column_specs[0].identity || !d.query_sql.empty() || !d.index.empty() || !d.owner.empty() ||
+			    !d.new_name.empty())
+				throw BinderException("DDL v6 set_default options are invalid");
+			d.default_kind = d.column_specs[0].default_kind;
+			d.default_value = d.column_specs[0].default_value;
 		}
 		for (auto &k : keys) {
 			auto n = Text(k);
@@ -627,13 +1376,20 @@ struct DDLIntent {
 				throw BinderException("DDL index key is invalid");
 			d.keys.push_back(n);
 		}
+		if (!d.key_orders.empty()) {
+			if (d.action != "create_index" && d.action != "create_unique_index")
+				throw BinderException("DDL key_orders is only supported for create_index");
+			if (d.key_orders.size() != d.keys.size())
+				throw BinderException("DDL key_orders length mismatch");
+		}
 		const auto target = Quote(d.schema) + "." + Quote(d.name);
 		if (d.action == "create_table") {
 			if (d.columns.empty() || !d.keys.empty() || !d.index.empty() || !d.owner.empty())
 				throw BinderException("DDL create table options are invalid");
 			vector<string> defs = d.columns;
 			defs.insert(defs.end(), d.constraints.begin(), d.constraints.end());
-			d.sql = "CREATE TABLE " + target + " (" + StringUtil::Join(defs, ",") + ")";
+			d.sql = string(dialect == ODBCDialect::HANA ? "CREATE COLUMN TABLE " : "CREATE TABLE ") + target + " (" +
+			        StringUtil::Join(defs, ",") + ")";
 		} else if (d.action == "create_table_as") {
 			if (!d.columns.empty() || !d.constraints.empty() || !d.keys.empty() || !d.index.empty() ||
 			    !d.owner.empty() || !d.new_name.empty() || !d.column_name.empty() || d.query_sql.empty())
@@ -649,11 +1405,17 @@ struct DDLIntent {
 				throw BinderException("DDL drop table options are invalid");
 			d.sql = "DROP TABLE " + target + (dialect == ODBCDialect::HANA ? " RESTRICT" : "");
 		} else if (d.action == "create_index" || d.action == "create_unique_index") {
-			if (!d.columns.empty() || d.keys.empty() || d.index.empty() || !d.owner.empty())
+			if (!d.columns.empty() || !d.constraints.empty() || !d.query_sql.empty() || d.keys.empty() ||
+			    d.index.empty() || !d.owner.empty() || !d.new_name.empty() || !d.column_name.empty())
 				throw BinderException("DDL create index options are invalid");
 			vector<string> ks;
-			for (auto &k : d.keys)
-				ks.push_back(Quote(k));
+			ks.reserve(d.keys.size());
+			for (idx_t k = 0; k < d.keys.size(); k++) {
+				string part = Quote(d.keys[k]);
+				if (k < d.key_orders.size() && d.key_orders[k] == "desc")
+					part += " DESC";
+				ks.push_back(std::move(part));
+			}
 			d.sql = string(d.action == "create_unique_index" ? "CREATE UNIQUE INDEX " : "CREATE INDEX ") +
 			        Quote(d.schema) + "." + Quote(d.index) + " ON " + target + " (" + StringUtil::Join(ks, ",") + ")";
 		} else if (d.action == "drop_index") {
@@ -750,37 +1512,12 @@ struct DDLIntent {
 				d.sql = "ALTER TABLE " + target + " ALTER COLUMN " + Quote(d.column_name) +
 				        (d.action == "set_not_null" ? " SET NOT NULL" : " DROP NOT NULL");
 		} else if (d.action == "add_constraint") {
-			if (!Name(d.constraint_name))
-				throw BinderException("DDL constraint name is invalid");
-			string clause;
-			if (d.constraint_kind == "primary_key" || d.constraint_kind == "unique") {
-				if (d.constraint_keys.empty() || d.constraint_keys.size() > 32)
-					throw BinderException("DDL constraint keys are invalid");
-				vector<string> ks;
-				for (auto &k : d.constraint_keys)
-					ks.push_back(Quote(k));
-				clause = string(d.constraint_kind == "primary_key" ? "PRIMARY KEY (" : "UNIQUE (") +
-				         StringUtil::Join(ks, ",") + ")";
-			} else if (d.constraint_kind == "foreign_key") {
-				if (d.constraint_keys.empty() || d.constraint_keys.size() != d.reference_keys.size() ||
-				    !Name(d.reference_schema) || !Name(d.reference_table))
-					throw BinderException("DDL foreign key options are invalid");
-				vector<string> ck, rk;
-				for (auto &k : d.constraint_keys)
-					ck.push_back(Quote(k));
-				for (auto &k : d.reference_keys)
-					rk.push_back(Quote(k));
-				clause = "FOREIGN KEY (" + StringUtil::Join(ck, ",") + ") REFERENCES " + Quote(d.reference_schema) +
-				         "." + Quote(d.reference_table) + " (" + StringUtil::Join(rk, ",") + ")";
-			} else if (d.constraint_kind == "check") {
-				if (!Name(d.check_column) || !SimpleIntLiteral(d.check_value) ||
-				    (d.check_operator != "=" && d.check_operator != "<>" && d.check_operator != "<" &&
-				     d.check_operator != ">" && d.check_operator != "<=" && d.check_operator != ">="))
-					throw BinderException("DDL check constraint is unsupported");
-				clause = "CHECK (" + Quote(d.check_column) + " " + d.check_operator + " " + d.check_value + ")";
-			} else {
-				throw BinderException("DDL constraint kind is unsupported");
-			}
+			if (!Name(d.constraint_name) || !d.columns.empty() || !d.keys.empty() || !d.query_sql.empty() ||
+			    !d.index.empty() || !d.owner.empty() || !d.new_name.empty() || !d.column_name.empty())
+				throw BinderException("DDL constraint options are invalid");
+			string clause = constraint_clause(d.constraint_kind, d.constraint_keys, d.reference_schema, d.reference_table,
+			                                  d.reference_keys, d.check_column, d.check_operator, d.check_value,
+			                                  d.fk_on_delete, d.fk_on_update, d.check_nodes);
 			d.sql = "ALTER TABLE " + target + " ADD CONSTRAINT " + Quote(d.constraint_name) + " " + clause;
 		} else if (d.action == "drop_constraint") {
 			if (!Name(d.constraint_name))
@@ -807,8 +1544,8 @@ struct DDLIntent {
 
 class DDLSession {
 public:
-	DDLSession(ClientContext &ctx_p, SQLHDBC dbc, const string &product_p, int seconds)
-	    : ctx(ctx_p), product(product_p), stmt(nullptr, ODBCStatementDelete) {
+	DDLSession(ClientContext &ctx_p, SQLHDBC dbc, ODBCDialect dialect_p, const string &product_p, int seconds)
+	    : ctx(ctx_p), dialect(dialect_p), product(product_p), stmt(nullptr, ODBCStatementDelete) {
 		SQLHSTMT h = nullptr;
 		if (SQLAllocHandle(SQL_HANDLE_STMT, dbc, &h) != SQL_SUCCESS)
 			throw IOException("ODBC DDL statement allocation failed");
@@ -835,7 +1572,8 @@ public:
 		if (watcher.joinable())
 			watcher.join();
 	}
-	string product, sqlstate;
+	ODBCDialect dialect;
+	string product, sqlstate, last_odbc_state, last_message;
 	SQLINTEGER native_code = 0;
 	int64_t last_warning_count = 0;
 	GuardedODBCSourceError source;
@@ -848,10 +1586,16 @@ public:
 		SQLCHAR st[6] = {0};
 		SQLSMALLINT len = 0;
 		SQLGetDiagRec(SQL_HANDLE_STMT, stmt.get(), 1, st, &native_code, nullptr, 0, &len);
+		last_odbc_state = st[0] ? string(reinterpret_cast<char *>(st)) : source.state;
+		last_message = source.message;
 		if (cancelled.load() || ctx.IsInterrupted())
 			sqlstate = "57014";
+		else if (dialect == ODBCDialect::DAMENG)
+			sqlstate = MapDamengDDLSQLState(native_code, last_odbc_state.c_str(), last_message);
+		else if (dialect == ODBCDialect::DB2)
+			sqlstate = MapDb2DDLSQLState(native_code, last_odbc_state.c_str(), last_message);
 		else
-			sqlstate = st[0] ? string(reinterpret_cast<char *>(st)) : "HY000";
+			sqlstate = MapHanaDDLSQLState(native_code, last_odbc_state.c_str(), last_message);
 		return false;
 	}
 	vector<vector<string>> Query(const string &sql, const vector<string> &params = {}) {
@@ -1146,7 +1890,7 @@ static void ScanMetadata(ClientContext &ctx, TableFunctionInput &in, DataChunk &
 			throw InterruptException();
 		connection = ODBCConnection::Open(ODBCTypeConfig(ctx, d.dialect), d.catalog.connection_string, 5);
 		auto dbc = connection->GetConn();
-		session = make_uniq<DDLSession>(ctx, dbc, product, 10);
+		session = make_uniq<DDLSession>(ctx, dbc, d.dialect, product, 10);
 		auto &s = *session;
 		ServerFacts facts;
 		if (!QueryDialectFacts(d.dialect, dbc, s, d.schema, facts)) {
@@ -1542,7 +2286,7 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 	shared_ptr<ODBCConnection> connection;
 	unique_ptr<DDLSession> session;
 	const bool transactional = d.dialect == ODBCDialect::DB2;
-	bool sent = false, commit_sent = false;
+	bool sent = false, commit_sent = false, is_db2_truncate = false;
 	try {
 		if (ctx.IsInterrupted()) {
 			RejectGuard("57014", "source_identity", "operation cancelled");
@@ -1564,7 +2308,7 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 				RejectGuard("HY000", "source_identity", "ODBC DDL autocommit setup failed");
 			}
 		}
-		session = make_uniq<DDLSession>(ctx, dbc, product, intent.action == "reindex" ? 290 : 60);
+		session = make_uniq<DDLSession>(ctx, dbc, d.dialect, product, intent.action == "reindex" ? 290 : 60);
 		auto &s = *session;
 		ServerFacts facts;
 		if (!QueryDialectFacts(d.dialect, dbc, s, intent.schema, facts)) {
@@ -1591,7 +2335,6 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 		string native_sql = intent.sql;
 		bool source_noop = false;
 		bool no_op_commit = false;
-		bool is_db2_truncate = false;
 		vector<string> lock_tables;
 		auto add_lock_table = [&](const string &tbl) {
 			if (!tbl.empty() && std::find(lock_tables.begin(), lock_tables.end(), tbl) == lock_tables.end()) {
@@ -1680,6 +2423,33 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 					else
 						RejectGuard("42P07", "source_definition", "target table already exists");
 				}
+				if (!source_noop && intent.action == "create_table") {
+					auto is_db2_eff_nn = [&](const DDLColumnSpec &cs) {
+						if (cs.not_null || cs.primary_key || cs.identity)
+							return true;
+						for (const auto &con : intent.constraint_specs) {
+							if (con.kind == "primary_key" &&
+							    std::find(con.columns.begin(), con.columns.end(), cs.name) != con.columns.end())
+								return true;
+						}
+						return false;
+					};
+					for (const auto &cs : intent.column_specs) {
+						if (cs.unique && !is_db2_eff_nn(cs))
+							RejectGuard("42831", "source_definition", "Db2 PRIMARY KEY/UNIQUE requires NOT NULL columns");
+					}
+					for (const auto &con : intent.constraint_specs) {
+						if (con.kind == "unique") {
+							for (const auto &k : con.columns) {
+								auto it = std::find_if(intent.column_specs.begin(), intent.column_specs.end(),
+								                       [&](const DDLColumnSpec &c) { return c.name == k; });
+								if (it == intent.column_specs.end() || !is_db2_eff_nn(*it))
+									RejectGuard("42831", "source_definition",
+									            "Db2 PRIMARY KEY/UNIQUE requires NOT NULL columns");
+							}
+						}
+					}
+				}
 			} else if (intent.action == "drop_table") {
 				if (db2_table_row(intent.name).empty()) {
 					if (intent.conditional)
@@ -1760,9 +2530,31 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 				}
 			} else if (intent.action == "add_constraint") {
 				check_db2_table(intent.name);
-				if (intent.constraint_kind == "foreign_key") {
+				if (intent.constraint_kind == "primary_key" || intent.constraint_kind == "unique") {
+					for (const auto &k : intent.constraint_keys) {
+						auto cinfo = db2_col_info(intent.name, k);
+						if (cinfo.empty())
+							RejectGuard("42703", "source_definition", "constraint column does not exist");
+						if (cinfo[0][0] != "N")
+							RejectGuard("42831", "source_definition",
+							            "Db2 PRIMARY KEY/UNIQUE requires NOT NULL columns");
+					}
+				} else if (intent.constraint_kind == "foreign_key") {
+					if (!intent.fk_on_update.empty() && intent.fk_on_update != "no_action" &&
+					    intent.fk_on_update != "restrict")
+						RejectGuard("0A000", "source_definition", "unsupported Db2 foreign key UPDATE action");
 					check_db2_table(intent.reference_table);
 					add_lock_table(intent.reference_table);
+				} else if (intent.constraint_kind == "check") {
+					if (intent.check_nodes.empty()) {
+						if (db2_col_info(intent.name, intent.check_column).empty())
+							RejectGuard("42703", "source_definition", "check column does not exist");
+					} else {
+						for (const auto &nd : intent.check_nodes) {
+							if (!nd.column_name.empty() && db2_col_info(intent.name, nd.column_name).empty())
+								RejectGuard("42703", "source_definition", "check column does not exist");
+						}
+					}
 				}
 				add_lock_table(intent.name);
 			} else if (intent.action == "drop_constraint") {
@@ -1795,6 +2587,10 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 					else
 						RejectGuard("42P07", "source_definition", "index name already exists in schema");
 				} else {
+					for (const auto &k : intent.keys) {
+						if (db2_col_info(intent.name, k).empty())
+							RejectGuard("42703", "source_definition", "index column does not exist");
+					}
 					add_lock_table(intent.name);
 				}
 			} else if (intent.action == "drop_index") {
@@ -1855,6 +2651,19 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 				    {intent.schema, tbl, col});
 				return rows.size() == 1 && !rows[0].empty() ? Trimmed(rows[0][0]) : string();
 			};
+			auto dm_col_type = [&](const string &tbl, const string &col) {
+				auto rows = s.Query(
+				    "SELECT COALESCE(MAX(DATA_TYPE),'') FROM ALL_TAB_COLUMNS WHERE OWNER=? AND TABLE_NAME=? AND COLUMN_NAME=?",
+				    {intent.schema, tbl, col});
+				return rows.size() == 1 && !rows[0].empty() ? Trimmed(rows[0][0]) : string();
+			};
+			auto reject_dm_create_lob = [&](const string &col_name) {
+				for (const auto &c : intent.column_specs) {
+					if (c.name == col_name && (c.type == "text" || c.type == "bytea"))
+						RejectGuard("0A000", "source_definition",
+						            "cannot use LOB column in key or check constraint on Dameng");
+				}
+			};
 			auto check_dm_col_deps = [&](const string &tbl, const string &col, const string &nullable) {
 				auto tc_flags = s.Query(
 				    "SELECT COALESCE(VIRTUAL_COLUMN,'NO'),COALESCE(HIDDEN_COLUMN,'NO') "
@@ -1913,6 +2722,28 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 						RejectGuard("42P07", "source_definition", "target object already exists");
 				} else if (dm_object_exists(intent.name)) {
 					RejectGuard("42P07", "source_definition", "target object already exists");
+				}
+				if (!source_noop && intent.action == "create_table") {
+					for (const auto &c : intent.column_specs) {
+						if ((c.primary_key || c.unique) && (c.type == "text" || c.type == "bytea"))
+							RejectGuard("0A000", "source_definition",
+							            "cannot use LOB column in key or check constraint on Dameng");
+					}
+					for (const auto &con : intent.constraint_specs) {
+						if (con.kind == "primary_key" || con.kind == "unique") {
+							for (const auto &k : con.columns)
+								reject_dm_create_lob(k);
+						} else if (con.kind == "check") {
+							if (con.check_nodes.empty()) {
+								reject_dm_create_lob(con.check_column);
+							} else {
+								for (const auto &nd : con.check_nodes) {
+									if (!nd.column_name.empty())
+										reject_dm_create_lob(nd.column_name);
+								}
+							}
+						}
+					}
 				}
 			} else if (intent.action == "drop_table") {
 				if (!dm_table_exists(intent.name)) {
@@ -2049,6 +2880,31 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 					if (nullable == "Y")
 						no_op_commit = true;
 				}
+			} else if (intent.action == "add_constraint") {
+				if (!dm_table_exists(intent.name))
+					RejectGuard("42P01", "source_definition", "target table does not exist");
+				if (intent.constraint_kind == "primary_key" || intent.constraint_kind == "unique") {
+					for (const auto &k : intent.constraint_keys) {
+						if (IsDamengLOBType(dm_col_type(intent.name, k)))
+							RejectGuard("0A000", "source_definition",
+							            "cannot use LOB column in key or check constraint on Dameng");
+					}
+				} else if (intent.constraint_kind == "foreign_key") {
+					if (!dm_table_exists(intent.reference_table))
+						RejectGuard("42P01", "source_definition", "referenced table does not exist");
+				} else if (intent.constraint_kind == "check") {
+					if (intent.check_nodes.empty()) {
+						if (IsDamengLOBType(dm_col_type(intent.name, intent.check_column)))
+							RejectGuard("0A000", "source_definition",
+							            "cannot use LOB column in key or check constraint on Dameng");
+					} else {
+						for (const auto &nd : intent.check_nodes) {
+							if (!nd.column_name.empty() && IsDamengLOBType(dm_col_type(intent.name, nd.column_name)))
+								RejectGuard("0A000", "source_definition",
+								            "cannot use LOB column in key or check constraint on Dameng");
+						}
+					}
+				}
 			} else if (intent.action == "create_index" || intent.action == "create_unique_index") {
 				if (!dm_table_exists(intent.name))
 					RejectGuard("42P01", "source_definition", "target table does not exist");
@@ -2061,6 +2917,11 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 						source_noop = true;
 					else
 						RejectGuard("42P07", "source_definition", "index name already exists in schema");
+				} else {
+					for (const auto &k : intent.keys) {
+						if (IsDamengLOBType(dm_col_type(intent.name, k)))
+							RejectGuard("0A000", "source_definition", "cannot index LOB column on Dameng");
+					}
 				}
 			} else if (intent.action == "drop_index") {
 				auto idx_rows = s.Query("SELECT TABLE_NAME FROM ALL_INDEXES WHERE OWNER=? AND INDEX_NAME=?",
@@ -2181,6 +3042,35 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 				} else if (hana_view_exists(intent.name)) {
 					RejectGuard("42P07", "source_definition", "target object already exists");
 				}
+				if (!source_noop && intent.action == "create_table") {
+					auto reject_hana_create_lob = [&](const string &col_name) {
+						for (const auto &c : intent.column_specs) {
+							if (c.name == col_name && (c.type == "text" || c.type == "bytea"))
+								RejectGuard("0A000", "source_definition",
+								            "cannot use LOB column in key or check constraint on HANA");
+						}
+					};
+					for (const auto &c : intent.column_specs) {
+						if ((c.primary_key || c.unique) && (c.type == "text" || c.type == "bytea"))
+							RejectGuard("0A000", "source_definition",
+							            "cannot use LOB column in key or check constraint on HANA");
+					}
+					for (const auto &con : intent.constraint_specs) {
+						if (con.kind == "primary_key" || con.kind == "unique") {
+							for (const auto &k : con.columns)
+								reject_hana_create_lob(k);
+						} else if (con.kind == "check") {
+							if (con.check_nodes.empty()) {
+								reject_hana_create_lob(con.check_column);
+							} else {
+								for (const auto &nd : con.check_nodes) {
+									if (!nd.column_name.empty())
+										reject_hana_create_lob(nd.column_name);
+								}
+							}
+						}
+					}
+				}
 			} else if (intent.action == "drop_table") {
 				if (hana_table_row(intent.name).empty()) {
 					if (intent.conditional && !hana_view_exists(intent.name))
@@ -2254,28 +3144,16 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 					if (tc.type == "numeric" && tc.length == 0 && s1 == tc.scale && tc.precision > cur_len &&
 					    tc.precision <= 38)
 						new_type = "DECIMAL(" + std::to_string(tc.precision) + "," + std::to_string(tc.scale) + ")";
-				} else if (dtype == "NVARCHAR") {
+				} else if (dtype == "NVARCHAR" || dtype == "VARCHAR") {
 					if (tc.type == "varchar" && tc.precision == 0 && tc.scale == 0 && tc.length > cur_len &&
 					    tc.length <= 5000)
-						new_type = "NVARCHAR(" + std::to_string(tc.length) + ")";
+						new_type = dtype + "(" + std::to_string(tc.length) + ")";
 				}
 				if (new_type.empty())
 					RejectGuard("0A000", "source_definition", "only lossless type widening is supported");
 				const string null_kw = c[3] == "FALSE" ? "NOT NULL" : "NULL";
 				string alter_col_clause = Quote(intent.column_name) + " " + new_type + " " + null_kw;
-				if (c[4] == "1") {
-					if (dtype == "NVARCHAR" || dtype == "VARCHAR" || dtype == "CHAR" || dtype == "NCHAR") {
-						alter_col_clause += " DEFAULT " + Literal(c[7]);
-					} else {
-						string def_trim = Trimmed(c[7]);
-						bool ok = (dtype == "SMALLINT" || dtype == "INTEGER") ? SimpleIntLiteral(def_trim)
-						                                                      : IsSignedDecimalLiteral(def_trim);
-						if (!ok)
-							RejectGuard("0A000", "source_definition",
-							            "cannot preserve non-literal default during HANA alter column type");
-						alter_col_clause += " DEFAULT " + def_trim;
-					}
-				}
+				AppendPreservedHanaDefault(alter_col_clause, dtype, c);
 				native_sql = "ALTER TABLE " + target + " ALTER (" + alter_col_clause + ")";
 			} else if (intent.action == "set_default" || intent.action == "drop_default" ||
 			           intent.action == "set_not_null" || intent.action == "drop_not_null") {
@@ -2287,13 +3165,21 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 				auto gen_upper = StringUtil::Upper(Trimmed(c[5]));
 				if ((!gen_upper.empty() && gen_upper != "NONE") || !Trimmed(c[6]).empty())
 					RejectGuard("0A000", "source_definition", "cannot alter identity or generated column");
+				const string dtype = StringUtil::Upper(Trimmed(c[0]));
 				auto col_type = FormatHanaColumnType(c[0], c[1], c[2]);
+				const string null_kw = c[3] == "FALSE" ? "NOT NULL" : "NULL";
 				if (intent.action == "set_not_null") {
 					if (c[3] == "FALSE")
 						no_op_commit = true;
-					else
-						native_sql =
-						    "ALTER TABLE " + target + " ALTER (" + Quote(intent.column_name) + " " + col_type + " NOT NULL)";
+					else {
+						if (count_query("SELECT TO_VARCHAR(COUNT(*)) FROM " + target + " WHERE " +
+						                    Quote(intent.column_name) + " IS NULL",
+						                {}))
+							RejectGuard("23502", "source_definition", "column contains NULL values");
+						string alter_col_clause = Quote(intent.column_name) + " " + col_type + " NOT NULL";
+						AppendPreservedHanaDefault(alter_col_clause, dtype, c);
+						native_sql = "ALTER TABLE " + target + " ALTER (" + alter_col_clause + ")";
+					}
 				} else if (intent.action == "drop_not_null") {
 					if (count_query("SELECT TO_VARCHAR(COUNT(*)) FROM SYS.CONSTRAINTS WHERE SCHEMA_NAME=? "
 					                "AND TABLE_NAME=? AND COLUMN_NAME=? AND IS_PRIMARY_KEY='TRUE'",
@@ -2301,25 +3187,56 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 						RejectGuard("42831", "source_definition", "cannot drop NOT NULL on primary key column");
 					if (c[3] == "TRUE")
 						no_op_commit = true;
-					else
-						native_sql =
-						    "ALTER TABLE " + target + " ALTER (" + Quote(intent.column_name) + " " + col_type + " NULL)";
+					else {
+						string alter_col_clause = Quote(intent.column_name) + " " + col_type + " NULL";
+						AppendPreservedHanaDefault(alter_col_clause, dtype, c);
+						native_sql = "ALTER TABLE " + target + " ALTER (" + alter_col_clause + ")";
+					}
 				} else if (intent.action == "drop_default") {
 					native_sql = "ALTER TABLE " + target + " ALTER (" + Quote(intent.column_name) + " " + col_type +
-					             " DEFAULT NULL)";
+					             " " + null_kw + " DEFAULT NULL)";
 				} else {
 					string lit = DefaultLiteralSQL(d.dialect, intent.default_kind, intent.default_value);
 					native_sql = "ALTER TABLE " + target + " ALTER (" + Quote(intent.column_name) + " " + col_type +
-					             " DEFAULT " + lit + ")";
+					             " " + null_kw + " DEFAULT " + lit + ")";
 				}
 			} else if (intent.action == "add_constraint") {
 				const string ttype = check_hana_base_table(intent.name);
-				if (intent.constraint_kind == "foreign_key") {
+				if (intent.constraint_kind == "primary_key" || intent.constraint_kind == "unique") {
+					for (const auto &k : intent.constraint_keys) {
+						auto cr = hana_col_row(intent.name, k);
+						if (cr.empty())
+							RejectGuard("42703", "source_definition", "constraint column does not exist");
+						if (IsHanaLOBType(cr[0][0]))
+							RejectGuard("0A000", "source_definition",
+							            "cannot use LOB column in key or check constraint on HANA");
+					}
+				} else if (intent.constraint_kind == "foreign_key") {
 					if (ttype != "COLUMN")
 						RejectGuard("0A000", "source_definition", "HANA foreign keys require COLUMN tables");
 					if (check_hana_base_table(intent.reference_table) != "COLUMN")
 						RejectGuard("0A000", "source_definition",
 						            "HANA foreign key referenced table must be COLUMN table");
+				} else if (intent.constraint_kind == "check") {
+					if (intent.check_nodes.empty()) {
+						auto cr = hana_col_row(intent.name, intent.check_column);
+						if (cr.empty())
+							RejectGuard("42703", "source_definition", "check column does not exist");
+						if (IsHanaLOBType(cr[0][0]))
+							RejectGuard("0A000", "source_definition",
+							            "cannot use LOB column in key or check constraint on HANA");
+					} else {
+						for (const auto &nd : intent.check_nodes) {
+							if (!nd.column_name.empty()) {
+								auto cr = hana_col_row(intent.name, nd.column_name);
+								if (cr.empty())
+									RejectGuard("42703", "source_definition", "check column does not exist");
+								if (IsHanaLOBType(cr[0][0]))
+									RejectGuard("0A000", "source_definition",
+									            "cannot use LOB column in key or check constraint on HANA");
+							}
+						}
+					}
 				}
 			} else if (intent.action == "drop_constraint") {
 				check_hana_base_table(intent.name);
@@ -2348,8 +3265,7 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 						auto cr = hana_col_row(intent.name, k);
 						if (cr.empty())
 							RejectGuard("42703", "source_definition", "index column does not exist");
-						auto dt = StringUtil::Upper(Trimmed(cr[0][0]));
-						if (dt == "CLOB" || dt == "NCLOB" || dt == "BLOB" || dt == "TEXT" || dt == "BINTEXT")
+						if (IsHanaLOBType(cr[0][0]))
 							RejectGuard("0A000", "source_definition", "cannot index LOB column on HANA");
 					}
 				}
@@ -2420,7 +3336,7 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 			stage = warning_count > 0 ? "source_warning" : "";
 		}
 	} catch (const DDLGuardReject &rej) {
-		error = rej.sqlstate;
+		error = ValidSQLState(rej.sqlstate, "HY000");
 		stage = rej.stage;
 		if (transactional && session)
 			session->TryExec("ROLLBACK");
@@ -2433,19 +3349,57 @@ static void ScanDDL(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) 
 		if (error.empty())
 			error = ctx.IsInterrupted() ? "57014" : "08006";
 		if (sent && status != "COMMITTED") {
-			if (transactional && !commit_sent && session && session->TryExec("ROLLBACK")) {
-				status = "CONFIRMED_ROLLED_BACK";
-			} else if (!transactional && error.size() == 5 &&
-			           (error == "42S02" || error == "42S01" || error == "42S22" || error == "42S21" ||
-			            error == "42000" || error == "42501" || error == "3F000" || error == "42P01" ||
-			            error == "42P07" || error == "42703" || error == "42701" || error == "42704")) {
-				status = "CONFIRMED_NOT_EXECUTED";
+			if (d.dialect == ODBCDialect::DB2) {
+				if (session &&
+				    IsDb2LockTimeout(session->native_code, session->last_odbc_state.c_str(), session->last_message)) {
+					status = "CONFIRMED_NOT_EXECUTED";
+					stage = "source_lock";
+					error = "55P03";
+				} else if (is_db2_truncate) {
+					if (!commit_sent && session &&
+					    IsDb2TruncateConfirmedNotExecuted(session->native_code, session->last_odbc_state.c_str(),
+					                                      session->last_message)) {
+						status = "CONFIRMED_NOT_EXECUTED";
+						stage = "source_execute";
+					} else {
+						status = "UNKNOWN";
+					}
+				} else if (!commit_sent && session && session->TryExec("ROLLBACK")) {
+					status = "CONFIRMED_ROLLED_BACK";
+				} else {
+					status = "UNKNOWN";
+				}
+			} else if (d.dialect == ODBCDialect::DAMENG) {
+				if (session && IsDamengConfirmedNotExecuted(session->native_code, session->last_message)) {
+					status = "CONFIRMED_NOT_EXECUTED";
+					if (IsDamengLockTimeout(session->native_code, session->last_message))
+						stage = "source_lock";
+				} else if (error.size() == 5 &&
+				           (error == "42S02" || error == "42S01" || error == "42S22" || error == "42S21" ||
+				            error == "42000" || error == "42501" || error == "3F000" || error == "42P01" ||
+				            error == "42P07" || error == "42703" || error == "42701" || error == "42704")) {
+					status = "CONFIRMED_NOT_EXECUTED";
+				} else {
+					status = "UNKNOWN";
+				}
 			} else {
-				status = "UNKNOWN";
+				if (session && IsHanaConfirmedNotExecuted(session->native_code, session->last_message)) {
+					status = "CONFIRMED_NOT_EXECUTED";
+					if (IsHanaLockTimeout(session->native_code, session->last_message))
+						stage = "source_lock";
+				} else if (error.size() == 5 &&
+				           (error == "42S02" || error == "42S01" || error == "42S22" || error == "42S21" ||
+				            error == "42000" || error == "42501" || error == "3F000" || error == "42P01" ||
+				            error == "42P07" || error == "42703" || error == "42701" || error == "42704")) {
+					status = "CONFIRMED_NOT_EXECUTED";
+				} else {
+					status = "UNKNOWN";
+				}
 			}
 		} else if (transactional && session) {
 			session->TryExec("ROLLBACK");
 		}
+		error = ValidSQLState(error, "HY000");
 	}
 	if (connection) {
 		session.reset();

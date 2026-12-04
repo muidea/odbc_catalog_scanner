@@ -192,6 +192,7 @@ public:
 			case -6609:
 				error = "23502";
 				break;
+			case -6604:
 			case -6605:
 				error = "23514";
 				break;

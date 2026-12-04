@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 #include "duckdb.hpp"
 #include "guarded_odbc_source_error.hpp"
+#include "hana_default_utils.hpp"
 #include "odbc_guarded_row_count.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
@@ -103,8 +104,10 @@ static bool IsSafeHanaDefault(const string &data_type, const string &raw) {
 	auto upper = StringUtil::Upper(s);
 	if (upper == "NULL")
 		return true;
-	if (data_type == "BOOLEAN")
-		return upper == "TRUE" || upper == "FALSE";
+	if (data_type == "BOOLEAN") {
+		string canonical;
+		return NormalizeHanaBooleanDefault(s, canonical);
+	}
 	if (data_type == "TINYINT" || data_type == "SMALLINT" || data_type == "INTEGER" || data_type == "BIGINT" ||
 	    data_type == "DECIMAL" || data_type == "REAL" || data_type == "DOUBLE") {
 		if (s.size() > 64)
@@ -211,6 +214,7 @@ public:
 				break;
 			case 456:
 			case 457:
+			case 677:
 				error = "23514";
 				break;
 			case 293:
@@ -729,7 +733,7 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 			if (IsValidUint(c[3]))
 				result += ",\"scale\":" + c[3];
 		} else if (c[1] == "VARCHAR" || c[1] == "NVARCHAR" || c[1] == "CHAR" || c[1] == "NCHAR" || c[1] == "CLOB" ||
-		           c[1] == "NCLOB" || c[1] == "VARBINARY" || c[1] == "BLOB") {
+		           c[1] == "NCLOB" || c[1] == "BINARY" || c[1] == "VARBINARY" || c[1] == "BLOB") {
 			if (IsValidUint(c[2]))
 				result += ",\"max_length\":" + c[2];
 		}
