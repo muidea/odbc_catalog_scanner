@@ -30,7 +30,8 @@ ODBCCatalog::ODBCCatalog(AttachedDatabase &db_p, string connection_string_p, str
 		connection_pool.SetWaitTimeout(UBigIntValue::Get(wait_timeout));
 	}
 	ODBCTypeConfig type_config(db_p.GetDatabase(), dialect);
-	ODBCConnection::Open(type_config, connection_string);
+	auto connection = ODBCConnection::Open(type_config, connection_string);
+	connection_pool.SeedConnection(std::move(connection));
 }
 
 ODBCCatalog::~ODBCCatalog() = default;

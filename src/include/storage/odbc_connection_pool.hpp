@@ -50,6 +50,7 @@ public:
 	ODBCPoolConnection GetConnection();
 	//! Always returns a connection - even if the connection slots are exhausted
 	ODBCPoolConnection ForceGetConnection();
+	void SeedConnection(shared_ptr<ODBCConnection> connection);
 	void ReturnConnection(shared_ptr<ODBCConnection> connection);
 	void SetMaximumConnections(idx_t new_max);
 	void SetWaitTimeout(idx_t wait_timeout_millis_p);
