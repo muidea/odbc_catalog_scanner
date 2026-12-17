@@ -148,7 +148,7 @@ static void ODBCRelationalScan(ClientContext &context, TableFunctionInput &input
 				    throw InterruptException();
 			    }
 		    },
-		    deadline);
+		    deadline, &context);
 		if (bind.vendor && bind.category == "capabilities") {
 			string sql;
 			switch (RelationalCatalog(context, bind.database).GetDialect()) {

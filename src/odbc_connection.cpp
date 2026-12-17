@@ -1,4 +1,5 @@
 #include "query_odbc_source_error.hpp"
+#include "odbc_cancel_guard.hpp"
 #include "odbc_connection.hpp"
 #include "odbc_handle_guard.hpp"
 
@@ -93,7 +94,8 @@ void ODBCConnection::ResetSessionTemporalSettings() {
 	}
 }
 
-idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Value> params, bool streaming) {
+idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Value> params, bool streaming,
+                                  ClientContext *context) {
 	if (ODBCConnection::DebugPrintQueries()) {
 		Printer::Print(query + "\n");
 	}
@@ -112,10 +114,14 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 			ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, GetConn(), "source_prepare", query);
 		}
 
+		ODBCStatementCancelGuard cancel_guard(context, statement.get(), 0);
+		cancel_guard.ThrowIfInterrupted();
 		retcode = SQLExecDirectWithFallback(statement.get(), query);
 		if (!SQL_SUCCEEDED(retcode) && retcode != SQL_NO_DATA) {
+			cancel_guard.ThrowIfInterrupted();
 			ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), GetConn(), "source_execute", query);
 		}
+		cancel_guard.ThrowIfInterrupted();
 
 		return 0;
 	}
@@ -124,18 +130,24 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 	// 对于预编译语句接口，调用者负责清理语句句柄
 	// 我们只需要确保在失败时抛出适当的异常
 
+	ODBCStatementCancelGuard cancel_guard(context, stmt, 0);
+	cancel_guard.ThrowIfInterrupted();
+
 	if (params.empty()) {
 		retcode = SQLExecDirectWithFallback(stmt, query);
 		if (retcode == SQL_NO_DATA) {
+			cancel_guard.ThrowIfInterrupted();
 			return 0;
 		}
 	} else {
 		retcode = SQLPrepareWithFallback(stmt, query);
 	}
 	if (!SQL_SUCCEEDED(retcode)) {
+		cancel_guard.ThrowIfInterrupted();
 		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), params.empty() ? "source_execute" : "source_prepare",
 		                    query);
 	}
+	cancel_guard.ThrowIfInterrupted();
 
 	vector<ODBCParameter> odbc_params;
 	if (params.empty()) {
@@ -149,12 +161,14 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 		if (SQL_SUCCEEDED(col_ret) && num_cols > 0) {
 			affected_rows = -1;
 		}
+		cancel_guard.ThrowIfInterrupted();
 		return affected_rows >= 0 ? static_cast<idx_t>(affected_rows) : static_cast<idx_t>(-1);
 	}
 	if (params.size() > 0) {
 		SQLSMALLINT param_count;
 		retcode = SQLNumParams(stmt, &param_count);
 		if (!SQL_SUCCEEDED(retcode)) {
+			cancel_guard.ThrowIfInterrupted();
 			ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_describe", query);
 		}
 
@@ -171,6 +185,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 			ODBCParameter &mp_ref = odbc_params.back();
 			SQLRETURN bind_ret = mp_ref.BindParameter(stmt, odbc_params.size());
 			if (!SQL_SUCCEEDED(bind_ret)) {
+				cancel_guard.ThrowIfInterrupted();
 				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_bind", query);
 			}
 		}
@@ -178,11 +193,14 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 
 	retcode = SQLExecute(stmt);
 	if (retcode == SQL_NO_DATA) {
+		cancel_guard.ThrowIfInterrupted();
 		return 0;
 	}
 	if (!SQL_SUCCEEDED(retcode)) {
+		cancel_guard.ThrowIfInterrupted();
 		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_execute", query);
 	}
+	cancel_guard.ThrowIfInterrupted();
 
 	SQLLEN affected_rows = 0;
 	retcode = SQLRowCount(stmt, &affected_rows);
@@ -209,7 +227,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 unique_ptr<ODBCResult> ODBCConnection::QueryInternal(const string &query, vector<Value> params,
                                                      ODBCResultStreaming streaming,
                                                      ODBCConnectorInterface con_interface,
-                                                     vector<LogicalType> expected_types) {
+                                                     vector<LogicalType> expected_types, ClientContext *context) {
 
 	// 检查连接是否繁忙
 	bool expected = false;
@@ -238,7 +256,7 @@ unique_ptr<ODBCResult> ODBCConnection::QueryInternal(const string &query, vector
 
 		bool result_streaming = streaming == ODBCResultStreaming::ALLOW_STREAMING;
 		if (con_interface == ODBCConnectorInterface::BASIC) {
-			ODBCExecute(nullptr, query, params, result_streaming);
+			ODBCExecute(nullptr, query, params, result_streaming, context);
 			ReleaseConnection();
 			return unique_ptr<ODBCResult>(nullptr);
 		}
@@ -253,7 +271,7 @@ unique_ptr<ODBCResult> ODBCConnection::QueryInternal(const string &query, vector
 			ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, GetConn(), "source_prepare", query);
 		}
 
-		idx_t affected_rows = ODBCExecute(statement.get(), query, params, result_streaming);
+		idx_t affected_rows = ODBCExecute(statement.get(), query, params, result_streaming, context);
 		SQLSMALLINT num_cols = 0;
 		retcode = SQLNumResultCols(statement.get(), &num_cols);
 		if (!SQL_SUCCEEDED(retcode)) {
@@ -265,7 +283,7 @@ unique_ptr<ODBCResult> ODBCConnection::QueryInternal(const string &query, vector
 
 		auto self = shared_from_this();
 		return make_uniq<ODBCResult>(query, std::move(statement), type_config, affected_rows, num_cols, std::move(self),
-		                             streaming, std::move(expected_types));
+		                             streaming, std::move(expected_types), context);
 	} catch (...) {
 		// Failed construction leaves busy cleanup here, not in ODBCResult, so
 		// another query cannot acquire busy between two releases.
@@ -275,14 +293,14 @@ unique_ptr<ODBCResult> ODBCConnection::QueryInternal(const string &query, vector
 }
 
 unique_ptr<ODBCResult> ODBCConnection::Query(const string &query, ODBCResultStreaming streaming,
-                                             vector<LogicalType> expected_types) {
-	return Query(query, vector<Value>(), streaming, std::move(expected_types));
+                                             vector<LogicalType> expected_types, ClientContext *context) {
+	return Query(query, vector<Value>(), streaming, std::move(expected_types), context);
 }
 
 unique_ptr<ODBCResult> ODBCConnection::Query(const string &query, vector<Value> params, ODBCResultStreaming streaming,
-                                             vector<LogicalType> expected_types) {
+                                             vector<LogicalType> expected_types, ClientContext *context) {
 	return QueryInternal(query, params, streaming, ODBCConnectorInterface::PREPARED_STATEMENT,
-	                     std::move(expected_types));
+	                     std::move(expected_types), context);
 }
 
 void ODBCConnection::Execute(const string &query) {

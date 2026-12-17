@@ -121,7 +121,7 @@ static unique_ptr<GlobalTableFunctionState> ODBCInitGlobalState(ClientContext &c
 	auto &transaction = ODBCTransaction::Get(context, bind_data.table.catalog);
 	auto &con = transaction.GetConnection();
 
-	auto query_result = con.Query(select, bind_data.streaming, std::move(expected_types));
+	auto query_result = con.Query(select, bind_data.streaming, std::move(expected_types), &context);
 
 	// 检查查询结果是否为空
 	if (!query_result) {
@@ -184,7 +184,7 @@ static void ODBCScan(ClientContext &context, TableFunctionInput &data, DataChunk
 	}
 
 	while (true) {
-		DataChunk &res_chunk = gstate.result->NextChunk();
+		DataChunk &res_chunk = gstate.result->NextChunk(&context);
 
 		// 空结果集，设置输出为空
 		if (res_chunk.size() == 0) {
