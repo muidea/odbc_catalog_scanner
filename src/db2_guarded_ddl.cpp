@@ -1528,7 +1528,7 @@ static void DDLExecScan(ClientContext &ctx, TableFunctionInput &in, DataChunk &o
 		auto &s = *session;
 
 		auto facts = QueryDb2Facts(s, dbc, i.schema);
-		if (facts.database_name != i.database) {
+		if (StringUtil::Upper(facts.database_name) != StringUtil::Upper(i.database)) {
 			RejectDDL("0A000", "source_identity", "Db2 connected database mismatch");
 		}
 		if (facts.read_only) {
