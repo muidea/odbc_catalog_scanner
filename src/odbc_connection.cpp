@@ -303,6 +303,92 @@ unique_ptr<ODBCResult> ODBCConnection::Query(const string &query, vector<Value> 
 	                     std::move(expected_types), context);
 }
 
+static string StripTrailingSemicolonsODBC(const string &sql) {
+	string stripped = sql;
+	StringUtil::RTrim(stripped);
+	while (!stripped.empty() && stripped.back() == ';') {
+		stripped.pop_back();
+		StringUtil::RTrim(stripped);
+	}
+	return stripped;
+}
+
+void ODBCConnection::DescribeQuery(const string &query, vector<string> &names, vector<LogicalType> &types,
+                                   ClientContext *context) {
+	names.clear();
+	types.clear();
+	bool expected = false;
+	if (!connection_busy.compare_exchange_strong(expected, true)) {
+		throw IOException("ODBC connection is busy executing another query \"%s\"\n", query.c_str());
+	}
+	bool fallback_zero_row = false;
+	try {
+		if (!CheckConnectionHealth()) {
+			throw IOException("ODBC connection is not healthy for query \"%s\"\n", query.c_str());
+		}
+		lock_guard<std::recursive_mutex> l(query_lock);
+		auto hdbc = GetConn();
+		if (!hdbc) {
+			throw IOException("ODBC connection is not open for query \"%s\"\n", query.c_str());
+		}
+		ODBCStatementPtr statement(nullptr, ODBCStatementDelete);
+		SQLHSTMT hstmt = SQL_NULL_HSTMT;
+		SQLRETURN retcode = SQLAllocHandle(SQL_HANDLE_STMT, hdbc, &hstmt);
+		statement.reset(hstmt);
+		if (!SQL_SUCCEEDED(retcode)) {
+			ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, hdbc, "source_prepare", query);
+		}
+		ODBCStatementCancelGuard cancel_guard(context, statement.get(), 0);
+		cancel_guard.ThrowIfInterrupted();
+		retcode = SQLPrepareWithFallback(statement.get(), query);
+		if (!SQL_SUCCEEDED(retcode)) {
+			cancel_guard.ThrowIfInterrupted();
+			ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_prepare", query);
+		}
+		SQLSMALLINT num_cols = 0;
+		retcode = SQLNumResultCols(statement.get(), &num_cols);
+		if (!SQL_SUCCEEDED(retcode) || num_cols <= 0) {
+			fallback_zero_row = true;
+		} else {
+			for (SQLSMALLINT i = 0; i < num_cols; i++) {
+				SQLCHAR col_name[256] = {};
+				SQLCHAR type_name_buf[256] = {};
+				SQLSMALLINT name_len = 0, data_type = 0, decimal_digits = 0, nullable = 0, type_name_len = 0;
+				SQLULEN column_size = 0;
+				SQLLEN unused_attr = 0;
+				retcode = SQLDescribeCol(statement.get(), i + 1, col_name, sizeof(col_name), &name_len, &data_type,
+				                         &column_size, &decimal_digits, &nullable);
+				if (!SQL_SUCCEEDED(retcode)) {
+					ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_describe", query);
+				}
+				string type_name;
+				if (SQL_SUCCEEDED(SQLColAttribute(statement.get(), i + 1, SQL_DESC_TYPE_NAME, type_name_buf,
+				                                  sizeof(type_name_buf), &type_name_len, &unused_attr)) &&
+				    type_name_len > 0) {
+					type_name.assign(reinterpret_cast<char *>(type_name_buf), type_name_len);
+				}
+				names.emplace_back(reinterpret_cast<char *>(col_name), name_len > 0 ? name_len : 0);
+				types.push_back(
+				    ODBCTypes::ODBCToLogicalType(type_config, data_type, column_size, decimal_digits, type_name));
+			}
+		}
+		statement.reset();
+		ReleaseConnection();
+	} catch (...) {
+		ReleaseConnection();
+		throw;
+	}
+	if (fallback_zero_row) {
+		auto stripped = StripTrailingSemicolonsODBC(query);
+		auto desc_sql = "SELECT * FROM (" + stripped + ") AS __fqe_desc WHERE 1=0";
+		auto res = Query(desc_sql, ODBCResultStreaming::FORCE_MATERIALIZATION, {}, context);
+		for (auto &field : res->Fields()) {
+			names.push_back(field.name);
+			types.push_back(field.duckdb_type);
+		}
+	}
+}
+
 void ODBCConnection::Execute(const string &query) {
 	Execute(query, vector<Value>());
 }

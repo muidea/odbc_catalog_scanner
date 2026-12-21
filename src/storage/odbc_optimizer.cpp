@@ -19,6 +19,11 @@ void GatherODBCScans(LogicalOperator &op, ODBCOperators &result) {
 			auto &catalog = bind_data.table.ParentCatalog().Cast<ODBCCatalog>();
 			result.scans[catalog].push_back(get);
 		}
+		if (ODBCCatalog::IsODBCQuery(table_scan.name)) {
+			auto &bind_data = get.bind_data->Cast<ODBCQueryBindData>();
+			auto &catalog = bind_data.catalog.Cast<ODBCCatalog>();
+			result.scans[catalog].push_back(get);
+		}
 	}
 	// recurse into children
 	for (auto &child : op.children) {
@@ -40,6 +45,13 @@ void ODBCOptimizer::Optimize(OptimizerExtensionInput &input, unique_ptr<LogicalO
 			if (ODBCCatalog::IsODBCScan(get.function.name)) {
 				// odbc table scan - add to the catalog
 				auto &bind_data = get.bind_data->Cast<ODBCBindData>();
+				if (bind_data.streaming == ODBCResultStreaming::UNINITIALIZED ||
+				    result_streaming == ODBCResultStreaming::FORCE_MATERIALIZATION) {
+					bind_data.streaming = result_streaming;
+				}
+			}
+			if (ODBCCatalog::IsODBCQuery(get.function.name)) {
+				auto &bind_data = get.bind_data->Cast<ODBCQueryBindData>();
 				if (bind_data.streaming == ODBCResultStreaming::UNINITIALIZED ||
 				    result_streaming == ODBCResultStreaming::FORCE_MATERIALIZATION) {
 					bind_data.streaming = result_streaming;

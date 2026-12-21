@@ -63,6 +63,7 @@ public:
 
 	static void MaterializeODBCScans(PhysicalOperator &op);
 	static bool IsODBCScan(const string &name);
+	static bool IsODBCQuery(const string &name);
 
 public:
 	ODBCConnectionPool &GetConnectionPool() {

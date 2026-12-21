@@ -1,5 +1,6 @@
 #include "duckdb.hpp"
 #include "odbc_scanner.hpp"
+#include "fqe_fetch_metrics.hpp"
 #include "odbc_utils.hpp"
 #include "odbc_filter_pushdown.hpp"
 #include "storage/odbc_catalog.hpp"
@@ -191,6 +192,7 @@ static void ODBCScan(ClientContext &context, TableFunctionInput &data, DataChunk
 			output.SetCardinality(0);
 			return;
 		}
+		FQERecordFetchMetrics(context, "fqe_odbc_fetch_metrics", res_chunk);
 
 		// 没有列的结果集，设置输出为空
 		if (res_chunk.ColumnCount() == 0) {
@@ -293,6 +295,190 @@ ODBCScanFunction::ODBCScanFunction()
 	deserialize = ODBCScanDeserialize;
 	get_bind_info = ODBCGetBindInfo;
 	projection_pushdown = true;
+}
+
+//===--------------------------------------------------------------------===//
+// ODBC Query (Dameng / DB2 / SAP HANA)
+//===--------------------------------------------------------------------===//
+static void ValidateODBCReadOnlyQuery(const string &sql) {
+	vector<string> tokens;
+	string token;
+	bool single_quote = false;
+	bool double_quote = false;
+	bool line_comment = false;
+	bool block_comment = false;
+	size_t statement_terminators = 0;
+
+	auto flush_token = [&]() {
+		if (!token.empty()) {
+			tokens.push_back(StringUtil::Lower(token));
+			token.clear();
+		}
+	};
+
+	for (size_t i = 0; i < sql.size(); i++) {
+		char ch = sql[i];
+		char next = i + 1 < sql.size() ? sql[i + 1] : '\0';
+		if (line_comment) {
+			if (ch == '\n' || ch == '\r') {
+				line_comment = false;
+			}
+			continue;
+		}
+		if (block_comment) {
+			if (ch == '*' && next == '/') {
+				block_comment = false;
+				i++;
+			}
+			continue;
+		}
+		if (single_quote) {
+			if (ch == '\'') {
+				if (next == '\'') {
+					i++;
+				} else {
+					single_quote = false;
+				}
+			}
+			continue;
+		}
+		if (double_quote) {
+			if (ch == '"') {
+				if (next == '"') {
+					i++;
+				} else {
+					double_quote = false;
+				}
+			}
+			continue;
+		}
+		if (ch == '-' && next == '-') {
+			flush_token();
+			line_comment = true;
+			i++;
+			continue;
+		}
+		if (ch == '/' && next == '*') {
+			flush_token();
+			block_comment = true;
+			i++;
+			continue;
+		}
+		if (ch == '\'') {
+			flush_token();
+			single_quote = true;
+			continue;
+		}
+		if (ch == '"') {
+			flush_token();
+			double_quote = true;
+			continue;
+		}
+		if (ch == ';') {
+			flush_token();
+			statement_terminators++;
+		} else if (StringUtil::CharacterIsAlphaNumeric(ch) || ch == '_') {
+			token += ch;
+		} else {
+			flush_token();
+		}
+	}
+	flush_token();
+
+	if (single_quote || double_quote || block_comment) {
+		throw PermissionException("odbc_query contains an unterminated literal, identifier, or comment");
+	}
+	if (tokens.empty() || (tokens[0] != "select" && tokens[0] != "with")) {
+		throw PermissionException("odbc_query only accepts SELECT or WITH queries");
+	}
+	auto trimmed_sql = sql;
+	StringUtil::Trim(trimmed_sql);
+	if (statement_terminators > 1 || (statement_terminators == 1 && !StringUtil::EndsWith(trimmed_sql, ";"))) {
+		throw PermissionException("odbc_query accepts exactly one read-only statement");
+	}
+	unordered_set<string> forbidden = {"insert", "update", "delete",   "merge", "exec",   "execute", "create",
+	                                   "alter",  "drop",   "truncate", "grant", "revoke", "deny",    "use"};
+	for (auto &entry : tokens) {
+		if (forbidden.find(entry) != forbidden.end()) {
+			throw PermissionException("odbc_query only accepts read-only queries");
+		}
+	}
+}
+
+static unique_ptr<FunctionData> ODBCQueryBind(ClientContext &context, TableFunctionBindInput &input,
+                                              vector<LogicalType> &return_types, vector<string> &names) {
+	if (input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
+		throw BinderException("Parameters to odbc_query cannot be NULL");
+	}
+	auto sql = input.inputs[1].GetValue<string>();
+	ValidateODBCReadOnlyQuery(sql);
+	auto db_name = input.inputs[0].GetValue<string>();
+	auto &db_manager = DatabaseManager::Get(context);
+	auto db = db_manager.GetDatabase(context, db_name);
+	if (!db) {
+		throw BinderException("Failed to find attached database \"%s\" referenced in odbc_query", db_name);
+	}
+	auto &catalog = db->GetCatalog();
+	if (catalog.GetCatalogType() != "odbc_catalog") {
+		throw BinderException("Attached database \"%s\" does not refer to an ODBC catalog database", db_name);
+	}
+	auto &transaction = ODBCTransaction::Get(context, catalog);
+
+	vector<Value> params;
+	auto params_it = input.named_parameters.find("params");
+	if (params_it != input.named_parameters.end()) {
+		Value &struct_val = params_it->second;
+		if (struct_val.IsNull()) {
+			throw BinderException("Parameters to odbc_query cannot be NULL");
+		}
+		if (struct_val.type().id() != LogicalTypeId::STRUCT) {
+			throw BinderException("Query parameters must be specified in a STRUCT");
+		}
+		params = StructValue::GetChildren(struct_val);
+	}
+
+	if (params.empty()) {
+		transaction.GetConnection().DescribeQuery(sql, names, return_types, &context);
+		if (return_types.empty()) {
+			throw InvalidInputException("Failed to fetch return types for query '%s'", sql);
+		}
+		return make_uniq<ODBCQueryBindData>(catalog, nullptr, std::move(sql));
+	}
+
+	auto result = transaction.GetConnection().Query(sql, std::move(params), ODBCResultStreaming::FORCE_MATERIALIZATION,
+	                                                {}, &context);
+	for (auto &field : result->Fields()) {
+		names.push_back(field.name);
+		return_types.push_back(field.duckdb_type);
+	}
+	if (return_types.empty()) {
+		throw InvalidInputException("Failed to fetch return types for query '%s'", sql);
+	}
+	return make_uniq<ODBCQueryBindData>(catalog, std::move(result), std::move(sql));
+}
+
+static unique_ptr<GlobalTableFunctionState> ODBCQueryInitGlobalState(ClientContext &context,
+                                                                     TableFunctionInitInput &input) {
+	auto &bind_data = input.bind_data->CastNoConst<ODBCQueryBindData>();
+	unique_ptr<ODBCResult> odbc_result;
+	if (bind_data.result) {
+		odbc_result = std::move(bind_data.result);
+	} else {
+		auto &transaction = ODBCTransaction::Get(context, bind_data.catalog);
+		auto streaming = bind_data.streaming == ODBCResultStreaming::ALLOW_STREAMING
+		                     ? ODBCResultStreaming::ALLOW_STREAMING
+		                     : ODBCResultStreaming::FORCE_MATERIALIZATION;
+		odbc_result = transaction.GetConnection().Query(bind_data.query, streaming, {}, &context);
+	}
+	return make_uniq<ODBCGlobalState>(std::move(odbc_result));
+}
+
+ODBCQueryFunction::ODBCQueryFunction()
+    : TableFunction("odbc_query", {LogicalType::VARCHAR, LogicalType::VARCHAR}, ODBCScan, ODBCQueryBind,
+                    ODBCQueryInitGlobalState, ODBCInitLocalState) {
+	serialize = ODBCScanSerialize;
+	deserialize = ODBCScanDeserialize;
+	named_parameters["params"] = LogicalType::ANY;
 }
 
 } // namespace duckdb

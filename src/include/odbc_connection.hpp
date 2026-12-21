@@ -69,6 +69,8 @@ public:
 	                             vector<LogicalType> expected_types = {}, ClientContext *context = nullptr);
 	unique_ptr<ODBCResult> Query(const string &query, vector<Value> params, ODBCResultStreaming streaming,
 	                             vector<LogicalType> expected_types = {}, ClientContext *context = nullptr);
+	void DescribeQuery(const string &query, vector<string> &names, vector<LogicalType> &types,
+	                   ClientContext *context = nullptr);
 
 	bool IsOpen();
 	void Close();
