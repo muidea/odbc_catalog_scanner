@@ -62,6 +62,13 @@ static bool SimpleName(const string &s) {
 			return false;
 	return true;
 }
+static bool IsDamengSystemSchema(const string &schema) {
+	auto normalized = StringUtil::Lower(schema);
+	StringUtil::Trim(normalized);
+	// SYSDBA is the default user schema on standalone Dameng instances; only block metadata/audit schemas here.
+	return normalized == "information_schema" || normalized == "sys" || normalized == "sysauditor" ||
+	       normalized == "sysdbo";
+}
 static string Identifier(const string &s) {
 	return ODBCUtils::WriteIdentifier(s);
 }
@@ -544,8 +551,7 @@ static unique_ptr<FunctionData> BindInternal(ClientContext &ctx, TableFunctionBi
 	d->returning = is_returning;
 	d->schema = in.inputs[1].GetValue<string>();
 	d->table = in.inputs[2].GetValue<string>();
-	if (!SimpleName(d->schema) || !SimpleName(d->table) ||
-	    ODBCDialectUtil::IsInternalSchema(ODBCDialect::DAMENG, d->schema))
+	if (!SimpleName(d->schema) || !SimpleName(d->table) || IsDamengSystemSchema(d->schema))
 		Reject();
 	if (d->execute) {
 		d->expected = in.inputs[3].GetValue<string>();
