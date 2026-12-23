@@ -410,7 +410,8 @@ string ODBCUtils::BuildConnectionString(const string &dsn) {
 	return connection_string;
 }
 
-SQLHDBC ODBCUtils::Connect(const string &dsn, SQLHENV &out_env, uint32_t login_timeout) {
+SQLHDBC ODBCUtils::Connect(const string &dsn, SQLHENV &out_env, uint32_t login_timeout,
+                           const string &fallback_product) {
 	ODBCConnectGuard handles;
 	auto &env = handles.environment;
 	auto &dbc = handles.connection;
@@ -460,7 +461,7 @@ SQLHDBC ODBCUtils::Connect(const string &dsn, SQLHENV &out_env, uint32_t login_t
 	}
 
 	if (!SQL_SUCCEEDED(ret)) {
-		auto source = ReadGuardedODBCSourceError(SQL_HANDLE_DBC, dbc, "");
+		auto source = ReadGuardedODBCSourceError(SQL_HANDLE_DBC, dbc, fallback_product.empty() ? "odbc" : fallback_product);
 		if (!source.message.empty())
 			throw GuardedODBCConnectionFailure(std::move(source));
 		throw IOException("ODBC connection failed without a source diagnostic");

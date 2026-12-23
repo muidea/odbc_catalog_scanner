@@ -76,7 +76,8 @@ ODBCConnection &ODBCConnection::operator=(ODBCConnection &&other) noexcept {
 shared_ptr<ODBCConnection> ODBCConnection::Open(ODBCTypeConfig type_config, const string &connection_string,
                                                 uint32_t login_timeout) {
 	ODBCConnectGuard handles;
-	handles.connection = ODBCUtils::Connect(connection_string, handles.environment, login_timeout);
+	handles.connection =
+	    ODBCUtils::Connect(connection_string, handles.environment, login_timeout, ODBCFallbackProduct(type_config));
 	auto owned_connection = make_shared_ptr<OwnedODBCConnection>();
 	owned_connection->connection = handles.Release(owned_connection->environment);
 	auto conn = make_shared_ptr<ODBCConnection>(std::move(owned_connection), connection_string, std::move(type_config));
@@ -111,7 +112,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 		retcode = SQLAllocHandle(SQL_HANDLE_STMT, hdbc, &hstmt);
 		statement.reset(hstmt);
 		if (!SQL_SUCCEEDED(retcode)) {
-			ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, GetConn(), "source_prepare", query);
+			ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, GetConn(), "source_prepare", query, ODBCFallbackProduct(type_config));
 		}
 
 		ODBCStatementCancelGuard cancel_guard(context, statement.get(), 0);
@@ -119,7 +120,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 		retcode = SQLExecDirectWithFallback(statement.get(), query);
 		if (!SQL_SUCCEEDED(retcode) && retcode != SQL_NO_DATA) {
 			cancel_guard.ThrowIfInterrupted();
-			ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), GetConn(), "source_execute", query);
+			ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), GetConn(), "source_execute", query, ODBCFallbackProduct(type_config));
 		}
 		cancel_guard.ThrowIfInterrupted();
 
@@ -145,7 +146,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 	if (!SQL_SUCCEEDED(retcode)) {
 		cancel_guard.ThrowIfInterrupted();
 		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), params.empty() ? "source_execute" : "source_prepare",
-		                    query);
+		                    query, ODBCFallbackProduct(type_config));
 	}
 	cancel_guard.ThrowIfInterrupted();
 
@@ -169,7 +170,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 		retcode = SQLNumParams(stmt, &param_count);
 		if (!SQL_SUCCEEDED(retcode)) {
 			cancel_guard.ThrowIfInterrupted();
-			ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_describe", query);
+			ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_describe", query, ODBCFallbackProduct(type_config));
 		}
 
 		if (param_count != params.size()) {
@@ -186,7 +187,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 			SQLRETURN bind_ret = mp_ref.BindParameter(stmt, odbc_params.size());
 			if (!SQL_SUCCEEDED(bind_ret)) {
 				cancel_guard.ThrowIfInterrupted();
-				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_bind", query);
+				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_bind", query, ODBCFallbackProduct(type_config));
 			}
 		}
 	}
@@ -198,7 +199,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 	}
 	if (!SQL_SUCCEEDED(retcode)) {
 		cancel_guard.ThrowIfInterrupted();
-		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_execute", query);
+		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, GetConn(), "source_execute", query, ODBCFallbackProduct(type_config));
 	}
 	cancel_guard.ThrowIfInterrupted();
 
@@ -268,7 +269,7 @@ unique_ptr<ODBCResult> ODBCConnection::QueryInternal(const string &query, vector
 		SQLRETURN retcode = SQLAllocHandle(SQL_HANDLE_STMT, hdbc, &hstmt);
 		statement.reset(hstmt);
 		if (!SQL_SUCCEEDED(retcode)) {
-			ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, GetConn(), "source_prepare", query);
+			ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, GetConn(), "source_prepare", query, ODBCFallbackProduct(type_config));
 		}
 
 		idx_t affected_rows = ODBCExecute(statement.get(), query, params, result_streaming, context);
@@ -336,14 +337,14 @@ void ODBCConnection::DescribeQuery(const string &query, vector<string> &names, v
 		SQLRETURN retcode = SQLAllocHandle(SQL_HANDLE_STMT, hdbc, &hstmt);
 		statement.reset(hstmt);
 		if (!SQL_SUCCEEDED(retcode)) {
-			ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, hdbc, "source_prepare", query);
+			ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, hdbc, "source_prepare", query, ODBCFallbackProduct(type_config));
 		}
 		ODBCStatementCancelGuard cancel_guard(context, statement.get(), 0);
 		cancel_guard.ThrowIfInterrupted();
 		retcode = SQLPrepareWithFallback(statement.get(), query);
 		if (!SQL_SUCCEEDED(retcode)) {
 			cancel_guard.ThrowIfInterrupted();
-			ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_prepare", query);
+			ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_prepare", query, ODBCFallbackProduct(type_config));
 		}
 		SQLSMALLINT num_cols = 0;
 		retcode = SQLNumResultCols(statement.get(), &num_cols);
@@ -359,7 +360,7 @@ void ODBCConnection::DescribeQuery(const string &query, vector<string> &names, v
 				retcode = SQLDescribeCol(statement.get(), i + 1, col_name, sizeof(col_name), &name_len, &data_type,
 				                         &column_size, &decimal_digits, &nullable);
 				if (!SQL_SUCCEEDED(retcode)) {
-					ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_describe", query);
+					ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_describe", query, ODBCFallbackProduct(type_config));
 				}
 				string type_name;
 				if (SQL_SUCCEEDED(SQLColAttribute(statement.get(), i + 1, SQL_DESC_TYPE_NAME, type_name_buf,

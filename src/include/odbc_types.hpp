@@ -57,6 +57,22 @@ struct ODBCTypeConfig {
 	ODBCTypeConfig(DatabaseInstance &db, ODBCDialect dialect_p);
 };
 
+inline string ODBCFallbackProduct(const ODBCTypeConfig &type_config) {
+	if (!type_config.has_dialect) {
+		return "odbc";
+	}
+	switch (type_config.dialect) {
+	case ODBCDialect::HANA:
+		return "hana";
+	case ODBCDialect::DAMENG:
+		return "dameng";
+	case ODBCDialect::DB2:
+		return "db2";
+	default:
+		return "odbc";
+	}
+}
+
 class ODBCTypes {
 public:
 	static LogicalType TypeToLogicalType(const ODBCTypeConfig &type_config, const ODBCTypeData &input);

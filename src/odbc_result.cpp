@@ -177,7 +177,7 @@ static vector<ODBCField> ReadFields(const std::string &query, SQLHSTMT stmt, con
 	SQLRETURN retcode = SQLNumResultCols(stmt, &num_cols);
 
 	if (!SQL_SUCCEEDED(retcode)) {
-		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_describe", query);
+		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_describe", query, ODBCFallbackProduct(type_config));
 	}
 	if (num_cols == 0) {
 		return fields;
@@ -199,7 +199,7 @@ static vector<ODBCField> ReadFields(const std::string &query, SQLHSTMT stmt, con
 		                         &decimal_digits, &nullable);
 
 		if (!SQL_SUCCEEDED(retcode)) {
-			ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_describe", query);
+			ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_describe", query, ODBCFallbackProduct(type_config));
 		}
 
 		string type_name;
@@ -307,7 +307,8 @@ static vector<ODBCField> ReadFields(const std::string &query, SQLHSTMT stmt, con
 	return fields;
 }
 
-static void InitBinds(vector<ODBCField> &fields, SQLHSTMT stmt, SQLHDBC source_connection, const string &query) {
+static void InitBinds(vector<ODBCField> &fields, SQLHSTMT stmt, SQLHDBC source_connection, const string &query,
+                      const string &fallback_product) {
 	for (SQLSMALLINT i = 0; i < fields.size(); i++) {
 		ODBCField &f = fields[i];
 		if (!f.column_bound) {
@@ -317,7 +318,7 @@ static void InitBinds(vector<ODBCField> &fields, SQLHSTMT stmt, SQLHDBC source_c
 		    SQLBindCol(stmt, i + 1, f.c_type, f.bind_buffer.data(), f.bind_buffer.size(), &f.bind_length);
 
 		if (!SQL_SUCCEEDED(retcode)) {
-			ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_bind", query);
+			ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_bind", query, fallback_product);
 		}
 	}
 }
@@ -339,7 +340,7 @@ static size_t TextPayloadLength(const vector<char> &buffer, SQLSMALLINT c_type) 
 }
 
 static void ReadUnboundVariableData(vector<ODBCField> &fields, SQLHSTMT stmt, const string &query,
-                                    SQLHDBC source_connection) {
+                                    SQLHDBC source_connection, const string &fallback_product) {
 	static constexpr size_t CHUNK_SIZE = 8192;
 	static constexpr size_t MAX_VALUE_SIZE = MAX_BIND_BUFFER_SIZE * 16;
 	vector<char> buffer(CHUNK_SIZE);
@@ -366,7 +367,7 @@ static void ReadUnboundVariableData(vector<ODBCField> &fields, SQLHSTMT stmt, co
 				break;
 			}
 			if (!SQL_SUCCEEDED(retcode)) {
-				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_fetch", query);
+				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt, source_connection, "source_fetch", query, fallback_product);
 			}
 			size_t payload = 0;
 			if (field.c_type == SQL_C_BINARY) {
@@ -447,7 +448,7 @@ ODBCResult::ODBCResult(const std::string &query_p, ODBCStatementPtr stmt_p, ODBC
 				}
 
 				if (!fields.empty()) {
-					InitBinds(fields, stmt.get(), connection ? connection->GetConn() : SQL_NULL_HDBC, query);
+					InitBinds(fields, stmt.get(), connection ? connection->GetConn() : SQL_NULL_HDBC, query, ODBCFallbackProduct(type_config));
 					auto ltypes = CreateChunkTypes(fields, type_config);
 					this->data_chunk.Initialize(Allocator::DefaultAllocator(), ltypes);
 
@@ -576,7 +577,7 @@ void ODBCResult::HandleTruncatedData() {
 			}
 			if (!SQL_SUCCEEDED(status) || indicator == SQL_NULL_DATA) {
 				ThrowQueryODBCError(SQL_HANDLE_STMT, stmt.get(), connection ? connection->GetConn() : SQL_NULL_HDBC,
-				                    "source_fetch", query);
+				                    "source_fetch", query, ODBCFallbackProduct(type_config));
 			}
 			size_t length;
 			if (field.c_type == SQL_C_BINARY) {
@@ -673,7 +674,7 @@ bool ODBCResult::FetchNext() {
 
 	if (retcode == SQL_ERROR) {
 		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt.get(), connection ? connection->GetConn() : SQL_NULL_HDBC,
-		                    "source_fetch", query);
+		                    "source_fetch", query, ODBCFallbackProduct(type_config));
 	}
 
 	if (retcode == SQL_NO_DATA) {
@@ -685,7 +686,7 @@ bool ODBCResult::FetchNext() {
 			field.bind_length = DecodeIndicator(field.bind_length);
 		}
 	}
-	ReadUnboundVariableData(fields, stmt.get(), query, connection ? connection->GetConn() : SQL_NULL_HDBC);
+	ReadUnboundVariableData(fields, stmt.get(), query, connection ? connection->GetConn() : SQL_NULL_HDBC, ODBCFallbackProduct(type_config));
 	HandleTruncatedData();
 
 	for (size_t i = 0; i < fields.size(); i++) {
