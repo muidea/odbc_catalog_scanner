@@ -29,6 +29,7 @@ struct ODBCBindData : public FunctionData {
 	vector<string> remote_type_names;
 	vector<LogicalType> types;
 	string limit;
+	optional_idx limit_count;
 	ODBCResultStreaming streaming = ODBCResultStreaming::UNINITIALIZED;
 
 public:

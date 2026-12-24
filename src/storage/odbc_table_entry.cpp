@@ -59,7 +59,13 @@ TableFunction ODBCTableEntry::GetScanFunction(ClientContext &context, unique_ptr
 	}
 
 	bind_data = std::move(result);
-	return ODBCScanFunction();
+	ODBCScanFunction fn;
+	Value filter_pushdown_setting;
+	if (context.TryGetCurrentSetting(Identifier("odbc_catalog_experimental_filter_pushdown"), filter_pushdown_setting) &&
+	    !filter_pushdown_setting.IsNull()) {
+		fn.filter_pushdown = BooleanValue::Get(filter_pushdown_setting);
+	}
+	return fn;
 }
 
 TableStorageInfo ODBCTableEntry::GetStorageInfo(ClientContext &context) {

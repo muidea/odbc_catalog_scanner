@@ -117,6 +117,22 @@ static unique_ptr<GlobalTableFunctionState> ODBCInitGlobalState(ClientContext &c
 	if (!pushdown.where_clause.empty()) {
 		select += " WHERE " + pushdown.where_clause;
 	}
+	if (bind_data.limit_count.IsValid() && pushdown.unpushed_filter_columns.empty()) {
+		auto limit_str = to_string(bind_data.limit_count.GetIndex());
+		switch (dialect) {
+		case ODBCDialect::HANA:
+			select += " LIMIT " + limit_str;
+			break;
+		case ODBCDialect::DB2:
+			select += " FETCH FIRST " + limit_str + " ROWS ONLY";
+			break;
+		case ODBCDialect::DAMENG:
+			select = "SELECT * FROM (" + select + ") WHERE ROWNUM <= " + limit_str;
+			break;
+		default:
+			break;
+		}
+	}
 
 	// run the query
 	auto &transaction = ODBCTransaction::Get(context, bind_data.table.catalog);
@@ -293,6 +309,7 @@ ODBCScanFunction::ODBCScanFunction()
 	get_bind_info = ODBCGetBindInfo;
 	get_table_entry = ODBCGetTableEntry;
 	projection_pushdown = true;
+	filter_pushdown = true;
 }
 
 //===--------------------------------------------------------------------===//

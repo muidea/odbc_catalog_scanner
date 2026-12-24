@@ -449,10 +449,13 @@ SQLHDBC ODBCUtils::Connect(const string &dsn, SQLHENV &out_env, uint32_t login_t
 	}
 
 	if (!SQL_SUCCEEDED(ret)) {
-		auto source = ReadGuardedODBCSourceError(SQL_HANDLE_DBC, dbc, fallback_product.empty() ? "odbc" : fallback_product);
+		const string product = fallback_product.empty() ? "odbc" : fallback_product;
+		auto source = ReadGuardedODBCSourceError(SQL_HANDLE_DBC, dbc, product);
 		if (!source.message.empty())
 			throw GuardedODBCConnectionFailure(std::move(source));
-		throw IOException("ODBC connection failed without a source diagnostic");
+		throw IOException("%s", QueryScannerMessage(product, "source_diagnostic_unavailable",
+		                                            "ODBC connection failed without a source diagnostic",
+		                                            "source_connect"));
 	}
 
 	return handles.Release(out_env);

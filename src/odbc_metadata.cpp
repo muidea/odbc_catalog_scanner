@@ -50,8 +50,8 @@ static bool ODBCMetadataSchemaIsInternal(const string &name) {
 }
 
 static void ODBCMetadataAppendSchema(ClientContext &context, ODBCMetadataBindData &bind_data,
-                                     SchemaCatalogEntry &schema) {
-	if (ODBCMetadataSchemaIsInternal(schema.name.GetIdentifierName())) {
+                                     SchemaCatalogEntry &schema, bool explicit_schema_filter = false) {
+	if (!explicit_schema_filter && ODBCMetadataSchemaIsInternal(schema.name.GetIdentifierName())) {
 		return;
 	}
 	schema.Scan(context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
@@ -104,8 +104,20 @@ static unique_ptr<FunctionData> ODBCMetadataBind(ClientContext &context, TableFu
 	auto bind_data = make_uniq<ODBCMetadataBindData>();
 	auto &odbc_catalog = catalog.Cast<ODBCCatalog>();
 	if (!schema_filter.empty()) {
-		auto &schema = odbc_catalog.GetSchema(context, Identifier(schema_filter));
-		ODBCMetadataAppendSchema(context, *bind_data, schema);
+		auto schema = odbc_catalog.LookupSchema(
+		    odbc_catalog.GetCatalogTransaction(context),
+		    EntryLookupInfo(CatalogType::SCHEMA_ENTRY, QualifiedName(Identifier(schema_filter))),
+		    OnEntryNotFound::RETURN_NULL);
+		if (!schema) {
+			auto default_schema_opt = odbc_catalog.GetDefaultSchema();
+			string default_schema =
+			    default_schema_opt.has_value() ? default_schema_opt->GetIdentifierName() : string();
+			if (!default_schema.empty() && StringUtil::CIEquals(schema_filter, default_schema)) {
+				return std::move(bind_data);
+			}
+			throw BinderException("Schema with name \"%s\" not found", schema_filter);
+		}
+		ODBCMetadataAppendSchema(context, *bind_data, *schema, true);
 	} else {
 		odbc_catalog.ScanSchemas(
 		    context, [&](SchemaCatalogEntry &schema) { ODBCMetadataAppendSchema(context, *bind_data, schema); });
@@ -140,7 +152,6 @@ static void ODBCMetadataScan(ClientContext &context, TableFunctionInput &data, D
 ODBCMetadataFunction::ODBCMetadataFunction()
     : TableFunction("odbc_catalog_metadata", {LogicalType::VARCHAR}, ODBCMetadataScan, ODBCMetadataBind,
                     ODBCMetadataInitGlobalState) {
-	GetSignature().AddArgs("schemas", LogicalType::VARCHAR);
 }
 
 } // namespace duckdb
