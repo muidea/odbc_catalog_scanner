@@ -105,7 +105,7 @@ inline unique_ptr<GlobalTableFunctionState> FQEFetchMetricsInit(ClientContext &,
 
 inline void RegisterFQEFetchMetricsFunction(ExtensionLoader &loader, const string &fn_name,
                                             table_function_bind_t bind_fn) {
-	TableFunction fn(fn_name, {}, FQEFetchMetricsScan, bind_fn, FQEFetchMetricsInit);
+	TableFunction fn(Identifier(fn_name), vector<LogicalType> {}, FQEFetchMetricsScan, bind_fn, FQEFetchMetricsInit);
 	loader.RegisterFunction(std::move(fn));
 }
 
