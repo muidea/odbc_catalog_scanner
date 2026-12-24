@@ -136,7 +136,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(clear_cache_scoped_func);
 
 	ODBCMetadataFunction metadata_function;
-	loader.RegisterFunction(metadata_function);
+	TableFunctionSet metadata_set("odbc_catalog_metadata");
+	metadata_set.AddFunction(metadata_function);
+	metadata_function.arguments.push_back(LogicalType::VARCHAR);
+	metadata_set.AddFunction(metadata_function);
+	loader.RegisterFunction(metadata_set);
 	ODBCQueryFunction query_function;
 	loader.RegisterFunction(query_function);
 	static auto bind_fn = +[](ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
@@ -173,6 +177,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	auto &config = DBConfig::GetConfig(db);
 	StorageExtension::Register(config, "odbc_catalog", make_shared_ptr<ODBCStorageExtension>());
 
+	config.AddExtensionOption("odbc_catalog_experimental_filter_pushdown",
+	                          "Whether or not to use filter pushdown for ODBC catalog scans", LogicalType::BOOLEAN,
+	                          Value::BOOLEAN(true));
 	config.AddExtensionOption("odbc_catalog_debug_show_queries",
 	                          "DEBUG SETTING: print all queries sent to ODBC catalog to stdout", LogicalType::BOOLEAN,
 	                          Value::BOOLEAN(false), SetODBCDebugQueryPrint);

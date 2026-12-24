@@ -689,30 +689,48 @@ static string NormalizedDamengType(const string &raw_type) {
 static bool IsValidUint(const string &v) {
 	return !v.empty() && v.find_first_not_of("0123456789") == string::npos;
 }
+static bool IsDamengDictPrivilegeError(const GuardedODBCSourceError &src) {
+	return src.state == "42S02" || src.state == "42501" || src.code == "-2106" || src.code == "-2111" ||
+	       src.code == "-5504" || src.code == "942";
+}
 static string Metadata(Session &s, const Data &d, string &stage, std::unordered_set<string> *column_names = nullptr) {
 	const auto filter = "OWNER=" + Literal(d.schema) + " AND TABLE_NAME=" + Literal(d.table);
 	stage = "source_metadata";
 	auto identity = s.Rows("SELECT NAME,USER FROM V$DATABASE");
-	if (identity.size() != 1 || identity[0].size() != 2 || identity[0][0].empty() ||
-	    (identity[0][1] != d.schema && identity[0][1] != "SYSDBA"))
+	if (identity.size() != 1 || identity[0].size() != 2 || identity[0][0].empty() || identity[0][1].empty())
 		Reject();
 	auto modes = s.Rows("SELECT PARA_NAME,PARA_VALUE FROM V$DM_INI WHERE PARA_NAME='COMPATIBLE_MODE'");
 	if (modes.size() != 1 || modes[0][1] != "0")
 		Reject();
 	auto unicode = s.Scalar("SELECT UNICODE()");
+	bool use_all_views = false;
+	auto view = [&](const char *suffix) -> string {
+		return string(use_all_views ? "ALL_" : "DBA_") + suffix;
+	};
 	stage = "source_table";
-	auto table =
-	    s.Rows("SELECT COALESCE(STATUS,'_'),COALESCE(PARTITIONED,'_'),COALESCE(TEMPORARY,'_'),"
-	           "COALESCE(NESTED,'_'),COALESCE(SECONDARY,'_'),COALESCE(IOT_TYPE,'_'),COALESCE(CLUSTER_NAME,'_'),"
-	           "COALESCE(READ_ONLY,'_'),COALESCE(COMPRESSION,'_'),COALESCE(DROPPED,'_') FROM DBA_TABLES WHERE " +
-	           filter);
+	const string table_select =
+	    "SELECT COALESCE(STATUS,'_'),COALESCE(PARTITIONED,'_'),COALESCE(TEMPORARY,'_'),"
+	    "COALESCE(NESTED,'_'),COALESCE(SECONDARY,'_'),COALESCE(IOT_TYPE,'_'),COALESCE(CLUSTER_NAME,'_'),"
+	    "COALESCE(READ_ONLY,'_'),COALESCE(COMPRESSION,'_'),COALESCE(DROPPED,'_') FROM ";
+	vector<vector<string>> table;
+	try {
+		table = s.Rows(table_select + "DBA_TABLES WHERE " + filter);
+	} catch (const GuardedODBCLocalRejection &) {
+		if (!IsDamengDictPrivilegeError(s.source))
+			throw;
+		s.source = GuardedODBCSourceError {};
+		s.error.clear();
+		use_all_views = true;
+		table = s.Rows(table_select + "ALL_TABLES WHERE " + filter);
+	}
 	if (table.size() != 1 ||
 	    table[0] != vector<string> {"VALID", "NO", "N", "_", "_", "IOT", "_", "_", "DISABLED", "_"})
 		Reject();
 	auto object = s.Rows("SELECT O.ID,O.SCHID,O.TYPE$,O.SUBTYPE$,COALESCE(O.VERSION,-1),"
 	                     "TO_CHAR(O.CRTDATE,'YYYY-MM-DD HH24:MI:SS'),COALESCE(O.INFO1,-1),COALESCE(O.INFO2,-1),"
 	                     "COALESCE(O.INFO3,-1),COALESCE(O.INFO4,-1),COALESCE(O.INFO5,'_'),COALESCE(O.INFO6,'_'),"
-	                     "COALESCE(O.INFO7,-1),COALESCE(O.INFO8,'_'),O.VALID FROM SYS.SYSOBJECTS O JOIN DBA_OBJECTS D "
+	                     "COALESCE(O.INFO7,-1),COALESCE(O.INFO8,'_'),O.VALID FROM SYS.SYSOBJECTS O JOIN " +
+	                     view("OBJECTS") + " D "
 	                     "ON O.ID=D.OBJECT_ID WHERE D.OWNER=" +
 	                     Literal(d.schema) + " AND D.OBJECT_NAME=" + Literal(d.table) + " AND D.OBJECT_TYPE='TABLE'");
 	if (object.size() != 1 || object[0][2] != "SCHOBJ" || object[0][3] != "UTAB" || object[0][6] != "2097152" ||
@@ -723,7 +741,8 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	                   "COALESCE(DATA_SCALE,-1),NULLABLE,COLUMN_ID,COALESCE(DEFAULT_LENGTH,0),COALESCE(DATA_DEFAULT,'_'),"
 	                   "COALESCE(HIDDEN_COLUMN,'_'),COALESCE(VIRTUAL_COLUMN,'_'),COALESCE(DATA_PRECISION,-1),"
 	                   "COALESCE(CHAR_LENGTH,0),COALESCE(CHAR_USED,'_'),"
-	                   "CASE WHEN DATA_DEFAULT IS NULL THEN '0' ELSE '1' END FROM DBA_TAB_COLS WHERE " +
+	                   "CASE WHEN DATA_DEFAULT IS NULL THEN '0' ELSE '1' END FROM " +
+	                   view("TAB_COLS") + " WHERE " +
 	                   filter + " ORDER BY COLUMN_ID");
 	auto raw = s.Rows("SELECT NAME,COLID,TYPE$,COALESCE(LENGTH$,0),COALESCE(SCALE,-1),NULLABLE$,COALESCE(DEFVAL,'_'),"
 	                  "INFO1,INFO2 FROM SYS.SYSCOLUMNS WHERE ID=" +
@@ -744,7 +763,8 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	}
 	stage = "source_constraints";
 	auto constraints = s.Rows("SELECT CONSTRAINT_NAME,CONSTRAINT_TYPE,STATUS,DEFERRABLE,DEFERRED,VALIDATED,"
-	                          "COALESCE(SEARCH_CONDITION,'_') FROM DBA_CONSTRAINTS WHERE " +
+	                          "COALESCE(SEARCH_CONDITION,'_') FROM " +
+	                          view("CONSTRAINTS") + " WHERE " +
 	                          filter + " ORDER BY CONSTRAINT_NAME");
 	std::unordered_set<string> pk_names;
 	for (auto &c : constraints) {
@@ -754,8 +774,8 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 		if (c[1] == "P")
 			pk_names.insert(c[0]);
 	}
-	auto constraint_cols = s.Rows("SELECT CONSTRAINT_NAME,COLUMN_NAME,POSITION FROM DBA_CONS_COLUMNS WHERE " + filter +
-	                              " ORDER BY CONSTRAINT_NAME,POSITION");
+	auto constraint_cols = s.Rows("SELECT CONSTRAINT_NAME,COLUMN_NAME,POSITION FROM " + view("CONS_COLUMNS") + " WHERE " +
+	                              filter + " ORDER BY CONSTRAINT_NAME,POSITION");
 	std::unordered_set<string> single_pk_cols;
 	for (const auto &pk_name : pk_names) {
 		vector<string> pk_cols;
@@ -766,34 +786,46 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 		if (pk_cols.size() == 1)
 			single_pk_cols.insert(pk_cols[0]);
 	}
-	if (s.Scalar("SELECT COUNT(*) FROM DBA_CONSTRAINTS WHERE CONSTRAINT_TYPE='R' AND R_OWNER=" + Literal(d.schema) +
-	             " AND R_CONSTRAINT_NAME IN (SELECT CONSTRAINT_NAME FROM DBA_CONSTRAINTS WHERE " + filter + ")") !=
-	        "0" ||
-	    s.Scalar("SELECT COUNT(*) FROM DBA_TRIGGERS WHERE TABLE_OWNER=" + Literal(d.schema) +
+	const string policies_view = view("POLICIES");
+	string policy_count;
+	try {
+		policy_count = s.Scalar("SELECT COUNT(*) FROM " + policies_view + " WHERE OBJECT_OWNER=" + Literal(d.schema) +
+		                        " AND OBJECT_NAME=" + Literal(d.table));
+	} catch (const GuardedODBCLocalRejection &) {
+		if (IsDamengDictPrivilegeError(s.source)) {
+			s.error = "42501";
+		}
+		throw;
+	}
+	if (s.Scalar("SELECT COUNT(*) FROM " + view("CONSTRAINTS") + " WHERE CONSTRAINT_TYPE='R' AND R_OWNER=" +
+	             Literal(d.schema) + " AND R_CONSTRAINT_NAME IN (SELECT CONSTRAINT_NAME FROM " + view("CONSTRAINTS") +
+	             " WHERE " + filter + ")") != "0" ||
+	    s.Scalar("SELECT COUNT(*) FROM " + view("TRIGGERS") + " WHERE TABLE_OWNER=" + Literal(d.schema) +
 	             " AND TABLE_NAME=" + Literal(d.table)) != "0" ||
-	    s.Scalar("SELECT COUNT(*) FROM DBA_POLICIES WHERE OBJECT_OWNER=" + Literal(d.schema) +
-	             " AND OBJECT_NAME=" + Literal(d.table)) != "0")
+	    policy_count != "0")
 		Reject();
 	stage = "source_indexes";
 	const auto index_filter = "TABLE_OWNER=" + Literal(d.schema) + " AND TABLE_NAME=" + Literal(d.table);
 	auto indexes = s.Rows("SELECT OWNER,INDEX_NAME,INDEX_TYPE,STATUS,UNIQUENESS,PARTITIONED,TEMPORARY,"
-	                      "GENERATED,COALESCE(FUNCIDX_STATUS,'_') FROM DBA_INDEXES WHERE " +
+	                      "GENERATED,COALESCE(FUNCIDX_STATUS,'_') FROM " +
+	                      view("INDEXES") + " WHERE " +
 	                      index_filter + " ORDER BY OWNER,INDEX_NAME");
 	for (auto &i : indexes)
 		if (i[0] != d.schema || (i[2] != "NORMAL" && i[2] != "CLUSTER") || i[3] != "VALID" ||
 		    (i[4] != "UNIQUE" && i[4] != "NONUNIQUE") || i[5] != "NO" || i[6] != "N" || i[8] != "_")
 			Reject();
 	stage = "source_index_columns";
-	auto index_cols = s.Rows(
-	    "SELECT INDEX_OWNER,INDEX_NAME,COLUMN_NAME,COLUMN_POSITION,COALESCE(DESCEND,'_') FROM DBA_IND_COLUMNS WHERE " +
-	    index_filter + " ORDER BY INDEX_OWNER,INDEX_NAME,COLUMN_POSITION");
+	auto index_cols = s.Rows("SELECT INDEX_OWNER,INDEX_NAME,COLUMN_NAME,COLUMN_POSITION,COALESCE(DESCEND,'_') FROM " +
+	                         view("IND_COLUMNS") + " WHERE " + index_filter +
+	                         " ORDER BY INDEX_OWNER,INDEX_NAME,COLUMN_POSITION");
 	stage = "source_index_objects";
 	auto index_objects =
 	    s.Rows("SELECT OWNER,OBJECT_NAME,OBJECT_ID,COALESCE(TO_CHAR(CREATED,'YYYY-MM-DD HH24:MI:SS'),'_'),"
-	           "COALESCE(TO_CHAR(LAST_DDL_TIME,'YYYY-MM-DD HH24:MI:SS'),'_'),STATUS FROM DBA_OBJECTS WHERE "
+	           "COALESCE(TO_CHAR(LAST_DDL_TIME,'YYYY-MM-DD HH24:MI:SS'),'_'),STATUS FROM " +
+	           view("OBJECTS") + " WHERE "
 	           "OBJECT_TYPE='INDEX' AND OWNER=" +
-	           Literal(d.schema) + " AND OBJECT_NAME IN (SELECT INDEX_NAME FROM DBA_INDEXES WHERE " + index_filter +
-	           ") ORDER BY OBJECT_NAME");
+	           Literal(d.schema) + " AND OBJECT_NAME IN (SELECT INDEX_NAME FROM " + view("INDEXES") + " WHERE " +
+	           index_filter + ") ORDER BY OBJECT_NAME");
 	string revision = JSONRows(identity) + JSONRows(modes) + JSON(unicode) + JSONRows(table) + JSONRows(object) +
 	                  JSONRows(cols) + JSONRows(raw) + JSONRows(constraints) + JSONRows(constraint_cols) +
 	                  JSONRows(indexes) + JSONRows(index_cols) + JSONRows(index_objects);
@@ -922,6 +954,12 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
 		// Snapshot before rollback/cancellation cleanup replaces handle diagnostics.
 		if (session && source_error.empty())
 			source_error = session->source.JSON();
+		if (local_rejection && error.empty() && session && IsDamengDictPrivilegeError(session->source) &&
+		    (stage == "source_metadata" || stage == "source_table" || stage == "source_columns" ||
+		     stage == "source_constraints" || stage == "source_indexes" || stage == "source_index_columns" ||
+		     stage == "source_index_objects")) {
+			error = "42501";
+		}
 		if (error.empty())
 			error = session && !session->error.empty()
 			            ? session->error

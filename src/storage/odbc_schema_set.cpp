@@ -31,6 +31,12 @@ void ODBCSchemaSet::LoadEntries(ClientContext &context) {
 		info.internal = false;
 		CreateEntry(make_uniq<ODBCSchemaEntry>(catalog, info));
 	}
+	if (!default_schema.empty() && created.insert(default_schema).second) {
+		CreateSchemaInfo info;
+		info.schema = default_schema;
+		info.internal = false;
+		CreateEntry(make_uniq<ODBCSchemaEntry>(catalog, info));
+	}
 }
 
 optional_ptr<CatalogEntry> ODBCSchemaSet::CreateSchema(ClientContext &context, CreateSchemaInfo &info) {

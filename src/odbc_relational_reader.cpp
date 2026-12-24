@@ -1,4 +1,5 @@
 #include "odbc_relational_reader.hpp"
+#include "guarded_odbc_source_error.hpp"
 #include "odbc_cancel_guard.hpp"
 
 #include "duckdb/common/string_util.hpp"
@@ -23,8 +24,14 @@ static void CatalogError(SQLHSTMT statement, const string &operation) {
 	SQLSMALLINT length = 0;
 	// 不携带驱动原始消息，避免其中的连接参数或默认表达式泄露。
 	SQLGetDiagRec(SQL_HANDLE_STMT, statement, 1, state, &native_error, nullptr, 0, &length);
-	throw IOException("ODBC relational catalog %s failed: SQLState=%s NativeError=%d", operation,
-	                  reinterpret_cast<const char *>(state), native_error);
+	const string summary = "ODBC relational catalog " + operation + " failed";
+	GuardedODBCSourceError src;
+	src.product = "odbc";
+	src.state = reinterpret_cast<const char *>(state);
+	src.code = std::to_string(native_error);
+	src.message = summary;
+	throw IOException("%s", QuerySourceMessage(src.state.empty() || src.state == "00000" ? "" : src.JSON(), summary,
+	                                           "source_describe", "", "odbc"));
 }
 
 static void Account(idx_t &used, idx_t payload) {

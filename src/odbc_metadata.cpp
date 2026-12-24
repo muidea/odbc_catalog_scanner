@@ -50,8 +50,8 @@ static bool ODBCMetadataSchemaIsInternal(const string &name) {
 }
 
 static void ODBCMetadataAppendSchema(ClientContext &context, ODBCMetadataBindData &bind_data,
-                                     SchemaCatalogEntry &schema) {
-	if (ODBCMetadataSchemaIsInternal(schema.name)) {
+                                     SchemaCatalogEntry &schema, bool explicit_schema_filter = false) {
+	if (!explicit_schema_filter && ODBCMetadataSchemaIsInternal(schema.name)) {
 		return;
 	}
 	schema.Scan(context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
@@ -103,8 +103,16 @@ static unique_ptr<FunctionData> ODBCMetadataBind(ClientContext &context, TableFu
 	auto bind_data = make_uniq<ODBCMetadataBindData>();
 	auto &odbc_catalog = catalog.Cast<ODBCCatalog>();
 	if (!schema_filter.empty()) {
-		auto &schema = odbc_catalog.GetSchema(context, schema_filter);
-		ODBCMetadataAppendSchema(context, *bind_data, schema);
+		auto schema = odbc_catalog.LookupSchema(odbc_catalog.GetCatalogTransaction(context),
+		                                        EntryLookupInfo(CatalogType::SCHEMA_ENTRY, schema_filter),
+		                                        OnEntryNotFound::RETURN_NULL);
+		if (!schema) {
+			if (StringUtil::CIEquals(schema_filter, odbc_catalog.GetDefaultSchema())) {
+				return std::move(bind_data);
+			}
+			throw BinderException("Schema with name \"%s\" not found", schema_filter);
+		}
+		ODBCMetadataAppendSchema(context, *bind_data, *schema, true);
 	} else {
 		odbc_catalog.ScanSchemas(
 		    context, [&](SchemaCatalogEntry &schema) { ODBCMetadataAppendSchema(context, *bind_data, schema); });
@@ -139,7 +147,6 @@ static void ODBCMetadataScan(ClientContext &context, TableFunctionInput &data, D
 ODBCMetadataFunction::ODBCMetadataFunction()
     : TableFunction("odbc_catalog_metadata", {LogicalType::VARCHAR}, ODBCMetadataScan, ODBCMetadataBind,
                     ODBCMetadataInitGlobalState) {
-	varargs = LogicalType::VARCHAR;
 }
 
 } // namespace duckdb
