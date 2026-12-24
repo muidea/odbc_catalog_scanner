@@ -1,4 +1,5 @@
 #include "odbc_relational_reader.hpp"
+#include "odbc_cancel_guard.hpp"
 
 #include "duckdb/common/string_util.hpp"
 
@@ -34,8 +35,8 @@ static void Account(idx_t &used, idx_t payload) {
 }
 
 ODBCRelationalReader::ODBCRelationalReader(SQLHDBC connection_p, std::function<void()> check_interrupt_p,
-                                           std::chrono::steady_clock::time_point deadline_p)
-    : connection(connection_p), check_interrupt(std::move(check_interrupt_p)), deadline(deadline_p) {
+                                           std::chrono::steady_clock::time_point deadline_p, ClientContext *context_p)
+    : connection(connection_p), check_interrupt(std::move(check_interrupt_p)), deadline(deadline_p), context(context_p) {
 }
 
 void ODBCRelationalReader::Check() const {
@@ -137,28 +138,43 @@ vector<ODBCRelationalRow> ODBCRelationalReader::ReadQuery(const string &sql, SQL
 	auto statement = Statement();
 	vector<ODBCRelationalRow> result;
 	idx_t used = 0;
-	auto status = SQLExecDirect(statement.get(), ODBCText(sql), SQL_NTS);
-	if (!SQL_SUCCEEDED(status)) {
-		CatalogError(statement.get(), "vendor metadata execute");
-	}
-	SQLSMALLINT actual = 0;
-	if (!SQL_SUCCEEDED(SQLNumResultCols(statement.get(), &actual)) || actual != columns) {
-		throw IOException("ODBC vendor catalog returned an unexpected column contract");
-	}
-	ReadCatalog(statement.get(), SQL_SUCCESS, "vendor metadata", [&](SQLHSTMT stmt) {
-		vector<string> values;
-		idx_t remaining = WINDOW_LIMIT / 3;
-		for (SQLUSMALLINT column = 1; column <= columns; column++) {
-			auto value = ReadString(stmt, column, remaining);
-			remaining -= value.size();
-			Account(used, value.size() + sizeof(string));
-			values.push_back(std::move(value));
+	ODBCStatementCancelGuard guard(context, statement.get(), true, deadline);
+	try {
+		guard.ThrowIfInterrupted();
+		Check();
+		auto status = SQLExecDirect(statement.get(), ODBCText(sql), SQL_NTS);
+		guard.ThrowIfInterrupted();
+		Check();
+		if (!SQL_SUCCEEDED(status)) {
+			CatalogError(statement.get(), "vendor metadata execute");
 		}
-		Account(used, sizeof(ODBCRelationalRow));
-		result.push_back({std::move(values)});
-	});
-	if (SQLMoreResults(statement.get()) != SQL_NO_DATA) {
-		throw IOException("ODBC vendor catalog returned unexpected extra results");
+		SQLSMALLINT actual = 0;
+		if (!SQL_SUCCEEDED(SQLNumResultCols(statement.get(), &actual)) || actual != columns) {
+			throw IOException("ODBC vendor catalog returned an unexpected column contract");
+		}
+		ReadCatalog(statement.get(), SQL_SUCCESS, "vendor metadata", [&](SQLHSTMT stmt) {
+			vector<string> values;
+			idx_t remaining = WINDOW_LIMIT / 3;
+			for (SQLUSMALLINT column = 1; column <= columns; column++) {
+				auto value = ReadString(stmt, column, remaining);
+				remaining -= value.size();
+				Account(used, value.size() + sizeof(string));
+				values.push_back(std::move(value));
+			}
+			Account(used, sizeof(ODBCRelationalRow));
+			result.push_back({std::move(values)});
+		});
+		guard.ThrowIfInterrupted();
+		Check();
+		if (SQLMoreResults(statement.get()) != SQL_NO_DATA) {
+			guard.ThrowIfInterrupted();
+			throw IOException("ODBC vendor catalog returned unexpected extra results");
+		}
+		guard.ThrowIfInterrupted();
+		Check();
+	} catch (...) {
+		guard.ThrowIfInterrupted();
+		throw;
 	}
 	return result;
 }
@@ -168,12 +184,26 @@ vector<ODBCRelationalRow> ODBCRelationalReader::ReadQuery(const string &sql, SQL
 void ODBCRelationalReader::StartQuery(const string &sql, SQLUSMALLINT columns) {
 	query_statement.reset();
 	auto statement = Statement();
-	auto status = SQLExecDirect(statement.get(), ODBCText(sql), SQL_NTS);
-	if (!SQL_SUCCEEDED(status))
-		CatalogError(statement.get(), "vendor metadata execute");
-	SQLSMALLINT actual = 0;
-	if (!SQL_SUCCEEDED(SQLNumResultCols(statement.get(), &actual)) || actual != columns)
-		throw IOException("ODBC vendor catalog returned an unexpected column contract");
+	{
+		ODBCStatementCancelGuard guard(context, statement.get(), true, deadline);
+		try {
+			guard.ThrowIfInterrupted();
+			Check();
+			auto status = SQLExecDirect(statement.get(), ODBCText(sql), SQL_NTS);
+			guard.ThrowIfInterrupted();
+			Check();
+			if (!SQL_SUCCEEDED(status))
+				CatalogError(statement.get(), "vendor metadata execute");
+			SQLSMALLINT actual = 0;
+			if (!SQL_SUCCEEDED(SQLNumResultCols(statement.get(), &actual)) || actual != columns)
+				throw IOException("ODBC vendor catalog returned an unexpected column contract");
+			guard.ThrowIfInterrupted();
+			Check();
+		} catch (...) {
+			guard.ThrowIfInterrupted();
+			throw;
+		}
+	}
 	query_columns = columns;
 	query_statement = std::move(statement);
 }
@@ -182,22 +212,42 @@ bool ODBCRelationalReader::ReadQueryRow(ODBCRelationalRow &row) {
 	if (!query_statement)
 		return false;
 	try {
-		Check();
-		auto status = SQLFetch(query_statement.get());
-		if (status == SQL_NO_DATA) {
-			if (SQLMoreResults(query_statement.get()) != SQL_NO_DATA)
-				throw IOException("ODBC vendor catalog returned unexpected extra results");
+		bool has_row = false;
+		{
+			ODBCStatementCancelGuard guard(context, query_statement.get(), true, deadline);
+			try {
+				guard.ThrowIfInterrupted();
+				Check();
+				auto status = SQLFetch(query_statement.get());
+				guard.ThrowIfInterrupted();
+				Check();
+				if (status == SQL_NO_DATA) {
+					if (SQLMoreResults(query_statement.get()) != SQL_NO_DATA) {
+						guard.ThrowIfInterrupted();
+						throw IOException("ODBC vendor catalog returned unexpected extra results");
+					}
+					guard.ThrowIfInterrupted();
+					Check();
+				} else if (!SQL_SUCCEEDED(status)) {
+					CatalogError(query_statement.get(), "vendor metadata fetch");
+				} else {
+					row.values.clear();
+					idx_t used = 0;
+					for (SQLUSMALLINT column = 1; column <= query_columns; column++) {
+						auto value = ReadString(query_statement.get(), column);
+						Account(used, value.size() + sizeof(string));
+						row.values.push_back(std::move(value));
+					}
+					has_row = true;
+				}
+			} catch (...) {
+				guard.ThrowIfInterrupted();
+				throw;
+			}
+		}
+		if (!has_row) {
 			query_statement.reset();
 			return false;
-		}
-		if (!SQL_SUCCEEDED(status))
-			CatalogError(query_statement.get(), "vendor metadata fetch");
-		row.values.clear();
-		idx_t used = 0;
-		for (SQLUSMALLINT column = 1; column <= query_columns; column++) {
-			auto value = ReadString(query_statement.get(), column);
-			Account(used, value.size() + sizeof(string));
-			row.values.push_back(std::move(value));
 		}
 		return true;
 	} catch (...) {
@@ -212,21 +262,35 @@ vector<ODBCRelationalObject> ODBCRelationalReader::Objects(const string &schema,
 	auto table_pattern = table.empty() ? string("%") : Pattern(table);
 	vector<ODBCRelationalObject> result;
 	idx_t used = 0;
-	auto status = SQLTables(statement.get(), nullptr, 0, ODBCText(schema_pattern), SQL_NTS, ODBCText(table_pattern),
-	                        SQL_NTS, ODBCText("'TABLE','VIEW'"), SQL_NTS);
-	ReadCatalog(statement.get(), status, "SQLTables", [&](SQLHSTMT stmt) {
-		auto catalog = ReadString(stmt, 1, 4096);
-		auto actual_schema = ReadString(stmt, 2, 4096);
-		auto name = ReadString(stmt, 3, 4096);
-		auto type = ReadString(stmt, 4, 256);
-		StringUtil::Trim(type);
-		if (actual_schema != schema || name.empty() || (!table.empty() && name != table) ||
-		    (type != "TABLE" && type != "VIEW")) {
-			throw IOException("ODBC relational catalog returned an unexpected table identity");
+	{
+		ODBCStatementCancelGuard guard(context, statement.get(), true, deadline);
+		try {
+			guard.ThrowIfInterrupted();
+			Check();
+			auto status = SQLTables(statement.get(), nullptr, 0, ODBCText(schema_pattern), SQL_NTS,
+			                        ODBCText(table_pattern), SQL_NTS, ODBCText("'TABLE','VIEW'"), SQL_NTS);
+			guard.ThrowIfInterrupted();
+			Check();
+			ReadCatalog(statement.get(), status, "SQLTables", [&](SQLHSTMT stmt) {
+				auto catalog = ReadString(stmt, 1, 4096);
+				auto actual_schema = ReadString(stmt, 2, 4096);
+				auto name = ReadString(stmt, 3, 4096);
+				auto type = ReadString(stmt, 4, 256);
+				StringUtil::Trim(type);
+				if (actual_schema != schema || name.empty() || (!table.empty() && name != table) ||
+				    (type != "TABLE" && type != "VIEW")) {
+					throw IOException("ODBC relational catalog returned an unexpected table identity");
+				}
+				Account(used, sizeof(ODBCRelationalObject) + catalog.size() + actual_schema.size() + name.size());
+				result.push_back({std::move(catalog), std::move(actual_schema), std::move(name)});
+			});
+			guard.ThrowIfInterrupted();
+			Check();
+		} catch (...) {
+			guard.ThrowIfInterrupted();
+			throw;
 		}
-		Account(used, sizeof(ODBCRelationalObject) + catalog.size() + actual_schema.size() + name.size());
-		result.push_back({std::move(catalog), std::move(actual_schema), std::move(name)});
-	});
+	}
 	std::sort(result.begin(), result.end(), [](const ODBCRelationalObject &a, const ODBCRelationalObject &b) {
 		if (a.schema != b.schema) {
 			return a.schema < b.schema;
@@ -305,64 +369,115 @@ vector<ODBCRelationalRow> ODBCRelationalReader::ReadTable(const ODBCRelationalOb
 		auto stmt = Statement();
 		// SQLColumns 是 pattern API；其 ColumnName=nullptr 表示所有列，不能使用 METADATA_ID=true。
 		auto schema = Pattern(object.schema), table = Pattern(object.name);
-		auto status = SQLColumns(stmt.get(), OptionalODBCText(object.catalog), object.catalog.empty() ? 0 : SQL_NTS,
-		                         ODBCText(schema), SQL_NTS, ODBCText(table), SQL_NTS, nullptr, 0);
-		ReadCatalog(stmt.get(), status, "SQLColumns", [&](SQLHSTMT statement) {
-			auto v = read(statement, 17);
-			identity(v, 0, 1, 2);
-			auto nullable = v[10];
-			StringUtil::Trim(nullable);
-			if (nullable != "0" && nullable != "1") {
-				throw InvalidInputException("Unknown ODBC SQLColumns NULLABLE value");
-			}
-			append({v[1], v[2], v[3], v[3], v[16], nullable == "1" ? "true" : "false", v[12], v[5]});
-		});
+		ODBCStatementCancelGuard guard(context, stmt.get(), true, deadline);
+		try {
+			guard.ThrowIfInterrupted();
+			Check();
+			auto status = SQLColumns(stmt.get(), OptionalODBCText(object.catalog), object.catalog.empty() ? 0 : SQL_NTS,
+			                         ODBCText(schema), SQL_NTS, ODBCText(table), SQL_NTS, nullptr, 0);
+			guard.ThrowIfInterrupted();
+			Check();
+			ReadCatalog(stmt.get(), status, "SQLColumns", [&](SQLHSTMT statement) {
+				auto v = read(statement, 17);
+				identity(v, 0, 1, 2);
+				auto nullable = v[10];
+				StringUtil::Trim(nullable);
+				if (nullable != "0" && nullable != "1") {
+					throw InvalidInputException("Unknown ODBC SQLColumns NULLABLE value");
+				}
+				append({v[1], v[2], v[3], v[3], v[16], nullable == "1" ? "true" : "false", v[12], v[5]});
+			});
+			guard.ThrowIfInterrupted();
+			Check();
+		} catch (...) {
+			guard.ThrowIfInterrupted();
+			throw;
+		}
 	} else if (category == "constraints") {
 		auto primary = Statement();
-		auto status =
-		    SQLPrimaryKeys(primary.get(), OptionalODBCText(object.catalog), object.catalog.empty() ? 0 : SQL_NTS,
-		                   ODBCText(object.schema), SQL_NTS, ODBCText(object.name), SQL_NTS);
-		ReadCatalog(primary.get(), status, "SQLPrimaryKeys", [&](SQLHSTMT statement) {
-			auto v = read(statement, 6);
-			identity(v, 0, 1, 2);
-			if (v[5].empty())
-				throw IOException("ODBC primary key name unavailable");
-			append({v[1], v[2], v[5], v[5], "P", v[4], v[3], "", "", "", "", "", ""});
-		});
+		{
+			ODBCStatementCancelGuard guard(context, primary.get(), true, deadline);
+			try {
+				guard.ThrowIfInterrupted();
+				Check();
+				auto status =
+				    SQLPrimaryKeys(primary.get(), OptionalODBCText(object.catalog), object.catalog.empty() ? 0 : SQL_NTS,
+				                   ODBCText(object.schema), SQL_NTS, ODBCText(object.name), SQL_NTS);
+				guard.ThrowIfInterrupted();
+				Check();
+				ReadCatalog(primary.get(), status, "SQLPrimaryKeys", [&](SQLHSTMT statement) {
+					auto v = read(statement, 6);
+					identity(v, 0, 1, 2);
+					if (v[5].empty())
+						throw IOException("ODBC primary key name unavailable");
+					append({v[1], v[2], v[5], v[5], "P", v[4], v[3], "", "", "", "", "", ""});
+				});
+				guard.ThrowIfInterrupted();
+				Check();
+			} catch (...) {
+				guard.ThrowIfInterrupted();
+				throw;
+			}
+		}
 		primary.reset();
 		auto foreign = Statement();
-		status = SQLForeignKeys(foreign.get(), nullptr, 0, nullptr, 0, nullptr, 0, OptionalODBCText(object.catalog),
-		                        object.catalog.empty() ? 0 : SQL_NTS, ODBCText(object.schema), SQL_NTS,
-		                        ODBCText(object.name), SQL_NTS);
-		ReadCatalog(foreign.get(), status, "SQLForeignKeys", [&](SQLHSTMT statement) {
-			auto v = read(statement, 14);
-			identity(v, 4, 5, 6);
-			if (v[11].empty())
-				throw IOException("ODBC foreign key name unavailable");
-			append({v[5], v[6], v[11], v[11], "F", v[8], v[7], v[1], v[2], v[3], ReferentialAction(v[9]),
-			        ReferentialAction(v[10]), v[13]});
-		});
+		ODBCStatementCancelGuard guard(context, foreign.get(), true, deadline);
+		try {
+			guard.ThrowIfInterrupted();
+			Check();
+			auto status =
+			    SQLForeignKeys(foreign.get(), nullptr, 0, nullptr, 0, nullptr, 0, OptionalODBCText(object.catalog),
+			                   object.catalog.empty() ? 0 : SQL_NTS, ODBCText(object.schema), SQL_NTS,
+			                   ODBCText(object.name), SQL_NTS);
+			guard.ThrowIfInterrupted();
+			Check();
+			ReadCatalog(foreign.get(), status, "SQLForeignKeys", [&](SQLHSTMT statement) {
+				auto v = read(statement, 14);
+				identity(v, 4, 5, 6);
+				if (v[11].empty())
+					throw IOException("ODBC foreign key name unavailable");
+				append({v[5], v[6], v[11], v[11], "F", v[8], v[7], v[1], v[2], v[3], ReferentialAction(v[9]),
+				        ReferentialAction(v[10]), v[13]});
+			});
+			guard.ThrowIfInterrupted();
+			Check();
+		} catch (...) {
+			guard.ThrowIfInterrupted();
+			throw;
+		}
 	} else if (category == "indexes") {
 		auto stmt = Statement();
-		auto status =
-		    SQLStatistics(stmt.get(), OptionalODBCText(object.catalog), object.catalog.empty() ? 0 : SQL_NTS,
-		                  ODBCText(object.schema), SQL_NTS, ODBCText(object.name), SQL_NTS, SQL_INDEX_ALL, SQL_QUICK);
-		ReadCatalog(stmt.get(), status, "SQLStatistics", [&](SQLHSTMT statement) {
-			auto v = read(statement, 13);
-			identity(v, 0, 1, 2);
-			if (v[6] == "0")
-				return;
-			if (v[5].empty() || (v[3] != "0" && v[3] != "1")) {
-				throw IOException("ODBC index name or uniqueness unavailable");
-			}
-			auto direction = StringUtil::Upper(v[9]);
-			if (direction.empty())
-				direction = "UNKNOWN";
-			if (direction != "A" && direction != "D" && direction != "UNKNOWN") {
-				throw IOException("ODBC index direction unavailable");
-			}
-			append({v[1], v[2], v[5], v[5], v[6], v[3] == "0" ? "true" : "false", v[7], v[8], direction, v[12]});
-		});
+		ODBCStatementCancelGuard guard(context, stmt.get(), true, deadline);
+		try {
+			guard.ThrowIfInterrupted();
+			Check();
+			auto status =
+			    SQLStatistics(stmt.get(), OptionalODBCText(object.catalog), object.catalog.empty() ? 0 : SQL_NTS,
+			                  ODBCText(object.schema), SQL_NTS, ODBCText(object.name), SQL_NTS, SQL_INDEX_ALL, SQL_QUICK);
+			guard.ThrowIfInterrupted();
+			Check();
+			ReadCatalog(stmt.get(), status, "SQLStatistics", [&](SQLHSTMT statement) {
+				auto v = read(statement, 13);
+				identity(v, 0, 1, 2);
+				if (v[6] == "0")
+					return;
+				if (v[5].empty() || (v[3] != "0" && v[3] != "1")) {
+					throw IOException("ODBC index name or uniqueness unavailable");
+				}
+				auto direction = StringUtil::Upper(v[9]);
+				if (direction.empty())
+					direction = "UNKNOWN";
+				if (direction != "A" && direction != "D" && direction != "UNKNOWN") {
+					throw IOException("ODBC index direction unavailable");
+				}
+				append({v[1], v[2], v[5], v[5], v[6], v[3] == "0" ? "true" : "false", v[7], v[8], direction, v[12]});
+			});
+			guard.ThrowIfInterrupted();
+			Check();
+		} catch (...) {
+			guard.ThrowIfInterrupted();
+			throw;
+		}
 	} else {
 		throw InvalidInputException("Unsupported odbc_relational_metadata category %s", category);
 	}

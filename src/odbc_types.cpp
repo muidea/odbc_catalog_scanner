@@ -84,6 +84,11 @@ static bool TryTypeToLogicalType(const ODBCTypeConfig &type_config, const ODBCTy
 			out_type = LogicalType::VARCHAR_COLLATION("odbc_exact_numeric");
 			return true;
 		}
+		if (type_config.has_dialect && type_config.dialect == ODBCDialect::HANA && precision >= 34 && scale == 0) {
+			// HANA SQLDescribeCol reports SMALLDECIMAL and unconstrained DECIMAL as (34,0)/(38,0).
+			out_type = LogicalType::VARCHAR_COLLATION("odbc_exact_numeric");
+			return true;
+		}
 		if (precision > 0 && precision <= 38 && scale >= 0 && scale <= precision) {
 			out_type = LogicalType::DECIMAL(NumericCast<uint8_t>(precision), NumericCast<uint8_t>(scale));
 			return true;

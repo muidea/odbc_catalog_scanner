@@ -126,11 +126,19 @@ bool ODBCCatalog::IsODBCScan(const string &name) {
 	return name == "odbc_catalog_scan";
 }
 
+bool ODBCCatalog::IsODBCQuery(const string &name) {
+	return name == "odbc_query";
+}
+
 void ODBCCatalog::MaterializeODBCScans(PhysicalOperator &op) {
 	if (op.type == PhysicalOperatorType::TABLE_SCAN) {
 		auto &table_scan = op.Cast<PhysicalTableScan>();
-		if (IsODBCScan(table_scan.function.GetName().GetIdentifierName())) {
+		auto fn_name = table_scan.function.GetName().GetIdentifierName();
+		if (IsODBCScan(fn_name)) {
 			table_scan.bind_data->Cast<ODBCBindData>().streaming = ODBCResultStreaming::FORCE_MATERIALIZATION;
+		}
+		if (IsODBCQuery(fn_name)) {
+			table_scan.bind_data->Cast<ODBCQueryBindData>().streaming = ODBCResultStreaming::FORCE_MATERIALIZATION;
 		}
 	}
 	for (auto &child : op.children) {

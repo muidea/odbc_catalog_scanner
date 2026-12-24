@@ -18,6 +18,7 @@
 #include <atomic>
 
 namespace duckdb {
+class ClientContext;
 class ODBCBinaryWriter;
 class ODBCTextWriter;
 struct ODBCBinaryReader;
@@ -65,9 +66,11 @@ public:
 	void Execute(const string &query);
 	void Execute(const string &query, vector<Value> params);
 	unique_ptr<ODBCResult> Query(const string &query, ODBCResultStreaming streaming,
-	                             vector<LogicalType> expected_types = {});
+	                             vector<LogicalType> expected_types = {}, ClientContext *context = nullptr);
 	unique_ptr<ODBCResult> Query(const string &query, vector<Value> params, ODBCResultStreaming streaming,
-	                             vector<LogicalType> expected_types = {});
+	                             vector<LogicalType> expected_types = {}, ClientContext *context = nullptr);
+	void DescribeQuery(const string &query, vector<string> &names, vector<LogicalType> &types,
+	                   ClientContext *context = nullptr);
 
 	bool IsOpen();
 	void Close();
@@ -96,8 +99,9 @@ public:
 private:
 	unique_ptr<ODBCResult> QueryInternal(const string &query, vector<Value> params, ODBCResultStreaming streaming,
 	                                     ODBCConnectorInterface con_interface,
-	                                     vector<LogicalType> expected_types = {});
-	idx_t ODBCExecute(SQLHSTMT stmt, const string &query, vector<Value> params, bool streaming);
+	                                     vector<LogicalType> expected_types = {}, ClientContext *context = nullptr);
+	idx_t ODBCExecute(SQLHSTMT stmt, const string &query, vector<Value> params, bool streaming,
+	                  ClientContext *context = nullptr);
 
 	std::recursive_mutex query_lock;
 	std::atomic<bool> connection_busy {false};
