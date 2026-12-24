@@ -480,7 +480,7 @@ ODBCQueryFunction::ODBCQueryFunction()
                     ODBCQueryInitGlobalState, ODBCInitLocalState) {
 	serialize = ODBCScanSerialize;
 	deserialize = ODBCScanDeserialize;
-	named_parameters["params"] = LogicalType::ANY;
+	GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) { options.Add("params", LogicalType::ANY); });
 }
 
 } // namespace duckdb
