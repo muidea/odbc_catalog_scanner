@@ -216,12 +216,8 @@ static string ValidSQLState(const string &candidate, const string &fallback) {
 }
 
 static bool IsHanaLockTimeout(SQLINTEGER native, const string &message) {
-	if (native == 131 || native == 146) {
-		return true;
-	}
-	auto lower = StringUtil::Lower(message);
-	return StringUtil::Contains(lower, "lock wait time") || StringUtil::Contains(lower, "lock-wait time") ||
-	       StringUtil::Contains(lower, "nowait");
+	(void)message;
+	return native == 131 || native == 146;
 }
 
 static string MapHanaDDLSQLState(SQLINTEGER native, const char *odbc_state, const string &message) {
@@ -232,13 +228,6 @@ static string MapHanaDDLSQLState(SQLINTEGER native, const char *odbc_state, cons
 		return "40P01";
 	}
 	if (native == 7) {
-		auto lower = StringUtil::Lower(message);
-		if (StringUtil::Contains(lower, "null value exists")) {
-			return "23502";
-		}
-		if (StringUtil::Contains(lower, "foreign key") || StringUtil::Contains(lower, "referenced table")) {
-			return "2BP01";
-		}
 		return "0A000";
 	}
 	switch (native) {

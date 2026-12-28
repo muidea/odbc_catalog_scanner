@@ -13,6 +13,7 @@
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "storage/odbc_catalog.hpp"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -288,6 +289,62 @@ public:
 			rows.push_back(std::move(row));
 		}
 		// Metadata SELECTs must have exactly one result, fully consumed.
+		rc = SQLMoreResults(stmt.get());
+		if (rc != SQL_NO_DATA) {
+			Check(rc);
+			Reject();
+		}
+		return rows;
+	}
+	vector<vector<string>> ForeignKeys(const string &pk_schema, const string &pk_table, const string &fk_schema,
+	                                   const string &fk_table) {
+		Start(false);
+		auto opt = [](const string &s) -> SQLCHAR * {
+			return s.empty() ? nullptr : reinterpret_cast<SQLCHAR *>(const_cast<char *>(s.c_str()));
+		};
+		auto opt_len = [](const string &s) -> SQLSMALLINT {
+			return s.empty() ? 0 : static_cast<SQLSMALLINT>(SQL_NTS);
+		};
+		Check(SQLForeignKeys(stmt.get(), nullptr, 0, opt(pk_schema), opt_len(pk_schema), opt(pk_table),
+		                     opt_len(pk_table), nullptr, 0, opt(fk_schema), opt_len(fk_schema), opt(fk_table),
+		                     opt_len(fk_table)));
+		vector<vector<string>> rows;
+		idx_t bytes = 0;
+		SQLRETURN rc;
+		while ((rc = SQLFetch(stmt.get())) != SQL_NO_DATA) {
+			Check(rc);
+			if (rows.size() >= 8192)
+				Reject();
+			auto read_col = [&](SQLUSMALLINT col, bool allow_null) {
+				char value[4096] = {0};
+				SQLLEN len = 0;
+				Check(SQLGetData(stmt.get(), col, SQL_C_CHAR, value, sizeof(value), &len));
+				if (len == SQL_NULL_DATA) {
+					if (!allow_null)
+						Reject();
+					return string();
+				}
+				if (len < 0 || len >= sizeof(value))
+					Reject();
+				bytes += static_cast<size_t>(len);
+				if (bytes > 1024 * 1024)
+					Reject();
+				return string(value, static_cast<size_t>(len));
+			};
+			string pk_sch = read_col(2, false);
+			string pk_tbl = read_col(3, false);
+			string pk_col = read_col(4, false);
+			string fk_sch = read_col(6, false);
+			string fk_tbl = read_col(7, false);
+			string fk_col = read_col(8, false);
+			string key_seq = read_col(9, false);
+			string upd_rule = read_col(10, true);
+			string del_rule = read_col(11, true);
+			string fk_name = read_col(12, false);
+			rows.push_back({std::move(pk_sch), std::move(pk_tbl), std::move(pk_col), std::move(fk_sch),
+			                std::move(fk_tbl), std::move(fk_col), std::move(key_seq), std::move(fk_name),
+			                std::move(upd_rule), std::move(del_rule)});
+		}
 		rc = SQLMoreResults(stmt.get());
 		if (rc != SQL_NO_DATA) {
 			Check(rc);
@@ -763,19 +820,30 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	}
 	stage = "source_constraints";
 	auto constraints = s.Rows("SELECT CONSTRAINT_NAME,CONSTRAINT_TYPE,STATUS,DEFERRABLE,DEFERRED,VALIDATED,"
-	                          "COALESCE(SEARCH_CONDITION,'_') FROM " +
+	                          "COALESCE(SEARCH_CONDITION,'_'),COALESCE(DELETE_RULE,'_') FROM " +
 	                          view("CONSTRAINTS") + " WHERE " +
 	                          filter + " ORDER BY CONSTRAINT_NAME");
 	std::unordered_set<string> pk_names;
+	std::unordered_set<string> outgoing_fk_names;
 	for (auto &c : constraints) {
-		if ((c[1] != "P" && c[1] != "U") || c[2] != "ENABLED" || c[3] != "NOT DEFERRABLE" || c[4] != "IMMEDIATE" ||
-		    c[5] != "VALIDATED" || c[6] != "_")
+		if (c[2] != "ENABLED" || c[3] != "NOT DEFERRABLE" || c[4] != "IMMEDIATE" || c[5] != "VALIDATED")
 			Reject();
-		if (c[1] == "P")
-			pk_names.insert(c[0]);
+		if (c[1] == "P" || c[1] == "U") {
+			if (c[6] != "_")
+				Reject();
+			if (c[1] == "P")
+				pk_names.insert(c[0]);
+		} else if (c[1] == "R") {
+			if (c[7] != "NO ACTION" && c[7] != "RESTRICT")
+				Reject();
+			outgoing_fk_names.insert(c[0]);
+		} else if (c[1] != "C") {
+			Reject();
+		}
 	}
-	auto constraint_cols = s.Rows("SELECT CONSTRAINT_NAME,COLUMN_NAME,POSITION FROM " + view("CONS_COLUMNS") + " WHERE " +
-	                              filter + " ORDER BY CONSTRAINT_NAME,POSITION");
+	auto constraint_cols = s.Rows(
+	    "SELECT CONSTRAINT_NAME,COALESCE(COLUMN_NAME,''),COALESCE(TO_CHAR(POSITION),'0') FROM " + view("CONS_COLUMNS") +
+	    " WHERE " + filter + " ORDER BY CONSTRAINT_NAME,COALESCE(POSITION,0),COALESCE(COLUMN_NAME,'')");
 	std::unordered_set<string> single_pk_cols;
 	for (const auto &pk_name : pk_names) {
 		vector<string> pk_cols;
@@ -797,10 +865,52 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 		}
 		throw;
 	}
-	if (s.Scalar("SELECT COUNT(*) FROM " + view("CONSTRAINTS") + " WHERE CONSTRAINT_TYPE='R' AND R_OWNER=" +
-	             Literal(d.schema) + " AND R_CONSTRAINT_NAME IN (SELECT CONSTRAINT_NAME FROM " + view("CONSTRAINTS") +
-	             " WHERE " + filter + ")") != "0" ||
-	    s.Scalar("SELECT COUNT(*) FROM " + view("TRIGGERS") + " WHERE TABLE_OWNER=" + Literal(d.schema) +
+	auto incoming_fks = s.Rows(
+	    "SELECT OWNER,TABLE_NAME,CONSTRAINT_NAME,STATUS,DEFERRABLE,DEFERRED,VALIDATED,"
+	    "COALESCE(DELETE_RULE,'_') FROM " +
+	    view("CONSTRAINTS") + " WHERE CONSTRAINT_TYPE='R' AND R_OWNER=" + Literal(d.schema) +
+	    " AND R_CONSTRAINT_NAME IN (SELECT CONSTRAINT_NAME FROM " + view("CONSTRAINTS") + " WHERE " + filter +
+	    ") ORDER BY OWNER,TABLE_NAME,CONSTRAINT_NAME");
+	std::unordered_set<string> incoming_fk_keys;
+	for (const auto &fk : incoming_fks) {
+		if (fk[3] != "ENABLED" || fk[4] != "NOT DEFERRABLE" || fk[5] != "IMMEDIATE" || fk[6] != "VALIDATED" ||
+		    (fk[7] != "NO ACTION" && fk[7] != "RESTRICT"))
+			Reject();
+		incoming_fk_keys.insert(fk[0] + "\x1f" + fk[1] + "\x1f" + fk[2]);
+	}
+	vector<vector<string>> outgoing_fk_rules;
+	if (!outgoing_fk_names.empty()) {
+		outgoing_fk_rules = s.ForeignKeys("", "", d.schema, d.table);
+		std::unordered_set<string> seen_outgoing;
+		for (const auto &row : outgoing_fk_rules) {
+			if (row[3] != d.schema || row[4] != d.table || (row[8] != "1" && row[8] != "3") ||
+			    (row[9] != "1" && row[9] != "3"))
+				Reject();
+			seen_outgoing.insert(row[7]);
+		}
+		for (const auto &name : outgoing_fk_names) {
+			if (!seen_outgoing.count(name))
+				Reject();
+		}
+		std::sort(outgoing_fk_rules.begin(), outgoing_fk_rules.end());
+	}
+	vector<vector<string>> incoming_fk_rules;
+	if (!incoming_fk_keys.empty()) {
+		incoming_fk_rules = s.ForeignKeys(d.schema, d.table, "", "");
+		std::unordered_set<string> seen_incoming;
+		for (const auto &row : incoming_fk_rules) {
+			if (row[0] != d.schema || row[1] != d.table || (row[8] != "1" && row[8] != "3") ||
+			    (row[9] != "1" && row[9] != "3"))
+				Reject();
+			seen_incoming.insert(row[3] + "\x1f" + row[4] + "\x1f" + row[7]);
+		}
+		for (const auto &key : incoming_fk_keys) {
+			if (!seen_incoming.count(key))
+				Reject();
+		}
+		std::sort(incoming_fk_rules.begin(), incoming_fk_rules.end());
+	}
+	if (s.Scalar("SELECT COUNT(*) FROM " + view("TRIGGERS") + " WHERE TABLE_OWNER=" + Literal(d.schema) +
 	             " AND TABLE_NAME=" + Literal(d.table)) != "0" ||
 	    policy_count != "0")
 		Reject();
@@ -828,6 +938,7 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	           index_filter + ") ORDER BY OBJECT_NAME");
 	string revision = JSONRows(identity) + JSONRows(modes) + JSON(unicode) + JSONRows(table) + JSONRows(object) +
 	                  JSONRows(cols) + JSONRows(raw) + JSONRows(constraints) + JSONRows(constraint_cols) +
+	                  JSONRows(incoming_fks) + JSONRows(outgoing_fk_rules) + JSONRows(incoming_fk_rules) +
 	                  JSONRows(indexes) + JSONRows(index_cols) + JSONRows(index_objects);
 	string result = "{\"database\":" + JSON(identity[0][0]) + ",\"schema\":" + JSON(d.schema) +
 	                ",\"table\":" + JSON(d.table) +

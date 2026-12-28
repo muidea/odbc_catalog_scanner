@@ -626,6 +626,10 @@ bool ODBCUtils::TryTransformConstant(const Value &val, ODBCDialect dialect, cons
 		return true;
 	}
 	if (val.type().id() == LogicalTypeId::BLOB) {
+		if (dialect != ODBCDialect::DAMENG) {
+			out.clear();
+			return false;
+		}
 		out = TransformBlobToODBC(StringValue::Get(val));
 		return true;
 	}

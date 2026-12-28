@@ -215,12 +215,8 @@ static string ValidSQLState(const string &candidate, const string &fallback) {
 }
 
 static bool IsDamengLockTimeout(SQLINTEGER native, const string &message) {
-	if (native == -6409 || native == -2229 || native == -6407 || native == -2670) {
-		return true;
-	}
-	auto lower = StringUtil::Lower(message);
-	return StringUtil::Contains(lower, "lock timeout") || StringUtil::Contains(lower, "lock wait") ||
-	       StringUtil::Contains(message, "锁超时");
+	(void)message;
+	return native == -6409 || native == -2229 || native == -6407 || native == -2670;
 }
 
 static string MapDamengDDLSQLState(SQLINTEGER native, const char *odbc_state, const string &message) {

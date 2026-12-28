@@ -609,12 +609,19 @@ static string Metadata(Session &s, const Data &d, string &stage) {
 	}
 	stage = "source_constraints";
 	auto constraints =
-	    s.Rows("SELECT CONSTRAINT_NAME,COLUMN_NAME,TO_VARCHAR(POSITION),IS_PRIMARY_KEY,IS_UNIQUE_KEY,"
-	           "COALESCE(CHECK_CONDITION,'_') FROM SYS.CONSTRAINTS WHERE " +
-	           filter + " ORDER BY CONSTRAINT_NAME,POSITION");
+	    s.Rows("SELECT CONSTRAINT_NAME,COALESCE(COLUMN_NAME,''),COALESCE(TO_VARCHAR(POSITION),'0'),"
+	           "IS_PRIMARY_KEY,IS_UNIQUE_KEY,COALESCE(CHECK_CONDITION,'_'),"
+	           "CASE WHEN LENGTH(COALESCE(CHECK_CONDITION,''))>3900 THEN '1' ELSE '0' END "
+	           "FROM SYS.CONSTRAINTS WHERE " +
+	           filter + " ORDER BY CONSTRAINT_NAME,COALESCE(POSITION,0),COALESCE(COLUMN_NAME,'')");
 	std::unordered_set<string> pk_names;
 	for (auto &c : constraints) {
-		if ((c[3] != "TRUE" && c[4] != "TRUE") || c[5] != "_")
+		if (c[6] != "0")
+			Reject();
+		bool is_pk = (c[3] == "TRUE" && (c[4] == "TRUE" || c[4] == "FALSE") && c[5] == "_");
+		bool is_uk = (c[3] == "FALSE" && c[4] == "TRUE" && c[5] == "_");
+		bool is_check = (c[3] == "FALSE" && c[4] == "FALSE" && c[5] != "_");
+		if (!is_pk && !is_uk && !is_check)
 			Reject();
 		if (c[3] == "TRUE")
 			pk_names.insert(c[0]);
@@ -629,11 +636,25 @@ static string Metadata(Session &s, const Data &d, string &stage) {
 		if (pk_cols.size() == 1)
 			single_pk_cols.insert(pk_cols[0]);
 	}
+	auto refs = s.Rows(
+	    "SELECT SCHEMA_NAME,TABLE_NAME,CONSTRAINT_NAME,COALESCE(TO_VARCHAR(POSITION),'0'),"
+	    "COALESCE(COLUMN_NAME,''),COALESCE(REFERENCED_SCHEMA_NAME,''),COALESCE(REFERENCED_TABLE_NAME,''),"
+	    "COALESCE(REFERENCED_COLUMN_NAME,''),COALESCE(UPDATE_RULE,''),COALESCE(DELETE_RULE,''),"
+	    "COALESCE(IS_ENFORCED,''),COALESCE(IS_VALIDATED,''),COALESCE(CHECK_TIME,'') "
+	    "FROM SYS.REFERENTIAL_CONSTRAINTS WHERE (" +
+	    filter + ") OR (REFERENCED_SCHEMA_NAME=" + Literal(d.schema) +
+	    " AND REFERENCED_TABLE_NAME=" + Literal(d.table) +
+	    ") ORDER BY SCHEMA_NAME,TABLE_NAME,CONSTRAINT_NAME,COALESCE(POSITION,0)");
+	for (const auto &r : refs) {
+		auto upd = StringUtil::Upper(r[8]);
+		auto del = StringUtil::Upper(r[9]);
+		if (r[10] != "TRUE" || r[11] != "TRUE" || r[12] != "IMMEDIATE" ||
+		    (!upd.empty() && upd != "RESTRICT" && upd != "NO ACTION") ||
+		    (!del.empty() && del != "RESTRICT" && del != "NO ACTION"))
+			Reject();
+	}
 	if (s.Scalar("SELECT TO_VARCHAR(COUNT(*)) FROM SYS.TRIGGERS WHERE SUBJECT_TABLE_SCHEMA=" + Literal(d.schema) +
-	             " AND SUBJECT_TABLE_NAME=" + Literal(d.table)) != "0" ||
-	    s.Scalar("SELECT TO_VARCHAR(COUNT(*)) FROM SYS.REFERENTIAL_CONSTRAINTS WHERE (" + filter +
-	             ") OR (REFERENCED_SCHEMA_NAME=" + Literal(d.schema) +
-	             " AND REFERENCED_TABLE_NAME=" + Literal(d.table) + ")") != "0")
+	             " AND SUBJECT_TABLE_NAME=" + Literal(d.table)) != "0")
 		Reject();
 	stage = "source_indexes";
 	auto indexes = s.Rows("SELECT INDEX_NAME,TO_VARCHAR(INDEX_OID),INDEX_TYPE,COALESCE(CONSTRAINT,'_'),"
@@ -642,7 +663,8 @@ static string Metadata(Session &s, const Data &d, string &stage) {
 	for (auto &i : indexes)
 		if (!IsAllowedHanaIndexType(i[2]))
 			Reject();
-	string revision = JSONRows(identity) + JSONRows(table) + JSONRows(cols) + JSONRows(constraints) + JSONRows(indexes);
+	string revision = JSONRows(identity) + JSONRows(table) + JSONRows(cols) + JSONRows(constraints) +
+	                  JSONRows(refs) + JSONRows(indexes);
 	string result = "{\"database\":" + JSON(identity[0][0]) + ",\"schema\":" + JSON(d.schema) +
 	                ",\"table\":" + JSON(d.table) + ",\"table_type\":" + JSON(t[1]) +
 	                ",\"object_id\":" + JSON(t[0] + ":" + t[16]) + ",\"revision\":" + JSON(revision) +
