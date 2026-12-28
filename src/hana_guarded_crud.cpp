@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -50,6 +51,38 @@ static string JSON(const string &s) {
 			if (static_cast<unsigned char>(c) < 32)
 				Reject();
 			out += c;
+		}
+	}
+	return out + "\"";
+}
+static string DiagQuote(const string &v) {
+	static constexpr char kHex[] = "0123456789abcdef";
+	string out = "\"";
+	for (unsigned char c : v) {
+		switch (c) {
+		case '"':
+			out += "\\\"";
+			break;
+		case '\\':
+			out += "\\\\";
+			break;
+		case '\n':
+			out += "\\n";
+			break;
+		case '\r':
+			out += "\\r";
+			break;
+		case '\t':
+			out += "\\t";
+			break;
+		default:
+			if (c < 0x20 || c == 0x7f) {
+				out += "\\x";
+				out += kHex[(c >> 4) & 0x0f];
+				out += kHex[c & 0x0f];
+			} else {
+				out += static_cast<char>(c);
+			}
 		}
 	}
 	return out + "\"";
@@ -189,6 +222,9 @@ public:
 	}
 	string error;
 	GuardedODBCSourceError source;
+	bool IsInterrupted() const {
+		return cancelled.load() || ctx.IsInterrupted();
+	}
 	void Check(SQLRETURN rc) {
 		if (rc == SQL_SUCCESS)
 			return;
@@ -668,9 +704,102 @@ static string Metadata(Session &s, const Data &d, string &stage) {
 			Reject();
 	}
 	stage = "source_triggers";
-	if (s.Scalar("SELECT TO_VARCHAR(COUNT(*)) FROM SYS.TRIGGERS WHERE SUBJECT_TABLE_SCHEMA=" + Literal(d.schema) +
-	             " AND SUBJECT_TABLE_NAME=" + Literal(d.table)) != "0")
+	auto trigger_count = s.Scalar("SELECT TO_VARCHAR(COUNT(*)) FROM SYS.TRIGGERS WHERE SUBJECT_TABLE_SCHEMA=" +
+	                              Literal(d.schema) + " AND SUBJECT_TABLE_NAME=" + Literal(d.table));
+	if (trigger_count != "0") {
+		// Fail-closed catalog-only diagnostic (no row data or trigger SQL body) to identify
+		// SAP HANA internal FK trigger attributes before implementing a source-attribute filter.
+		vector<pair<string, string>> dyn_cols;
+		if (!s.IsInterrupted()) {
+			try {
+				auto tcols = s.Rows(
+				    "SELECT COALESCE(COLUMN_NAME,''),COALESCE(DATA_TYPE_NAME,'') FROM SYS.VIEW_COLUMNS "
+				    "WHERE SCHEMA_NAME='SYS' AND VIEW_NAME='TRIGGERS' ORDER BY POSITION");
+				string col_summary;
+				for (idx_t idx = 0; idx < tcols.size(); idx++) {
+					if (idx > 0)
+						col_summary += ",";
+					col_summary += tcols[idx][0] + ":" + tcols[idx][1];
+					if (dyn_cols.size() < 32 && SimpleName(tcols[idx][0])) {
+						dyn_cols.emplace_back(tcols[idx][0], StringUtil::Upper(tcols[idx][1]));
+					}
+				}
+				std::fprintf(stderr,
+				             "[hana_guarded_crud] source_triggers rejected schema=%s table=%s count=%s refs=%zu view_cols=%s\n",
+				             DiagQuote(d.schema).c_str(), DiagQuote(d.table).c_str(), DiagQuote(trigger_count).c_str(),
+				             refs.size(), DiagQuote(col_summary).c_str());
+			} catch (...) {
+			}
+		}
+		if (!s.IsInterrupted() && !dyn_cols.empty()) {
+			try {
+				string select_list;
+				for (idx_t idx = 0; idx < dyn_cols.size(); idx++) {
+					if (idx > 0)
+						select_list += ",";
+					auto col_ident = Identifier(dyn_cols[idx].first);
+					auto col_upper = StringUtil::Upper(dyn_cols[idx].first);
+					if (col_upper == "DEFINITION" || dyn_cols[idx].second.find("LOB") != string::npos) {
+						select_list += "CASE WHEN " + col_ident + " IS NULL THEN 'NULL' ELSE 'LEN:' || COALESCE(TO_VARCHAR(LENGTH(" +
+						               col_ident + ")),'0') END";
+					} else {
+						select_list += "COALESCE(TO_VARCHAR(" + col_ident + "),'NULL')";
+					}
+				}
+				auto trows = s.Rows("SELECT " + select_list + " FROM SYS.TRIGGERS WHERE SUBJECT_TABLE_SCHEMA=" +
+				                    Literal(d.schema) + " AND SUBJECT_TABLE_NAME=" + Literal(d.table) + " LIMIT 8");
+				for (const auto &tr : trows) {
+					string line;
+					for (idx_t idx = 0; idx < tr.size() && idx < dyn_cols.size(); idx++) {
+						if (idx > 0)
+							line += " ";
+						line += dyn_cols[idx].first + "=" + DiagQuote(tr[idx]);
+					}
+					std::fprintf(stderr, "[hana_guarded_crud] trigger %s\n", line.c_str());
+				}
+			} catch (...) {
+				if (!s.IsInterrupted()) {
+					try {
+						auto trows = s.Rows(
+						    "SELECT COALESCE(SCHEMA_NAME,''),COALESCE(TRIGGER_NAME,'') FROM SYS.TRIGGERS "
+						    "WHERE SUBJECT_TABLE_SCHEMA=" +
+						    Literal(d.schema) + " AND SUBJECT_TABLE_NAME=" + Literal(d.table) +
+						    " ORDER BY SCHEMA_NAME,TRIGGER_NAME LIMIT 8");
+						for (const auto &tr : trows) {
+							std::fprintf(stderr, "[hana_guarded_crud] trigger_min schema=%s name=%s\n",
+							             DiagQuote(tr[0]).c_str(), DiagQuote(tr[1]).c_str());
+						}
+					} catch (...) {
+					}
+				}
+			}
+		}
+		if (!s.IsInterrupted()) {
+			try {
+				auto deps = s.Rows(
+				    "SELECT COALESCE(BASE_SCHEMA_NAME,''),COALESCE(BASE_OBJECT_NAME,''),COALESCE(BASE_OBJECT_TYPE,''),"
+				    "COALESCE(DEPENDENT_SCHEMA_NAME,''),COALESCE(DEPENDENT_OBJECT_NAME,''),"
+				    "COALESCE(DEPENDENT_OBJECT_TYPE,''),COALESCE(TO_VARCHAR(DEPENDENCY_TYPE),'') "
+				    "FROM SYS.OBJECT_DEPENDENCIES WHERE BASE_SCHEMA_NAME=" +
+				    Literal(d.schema) + " AND BASE_OBJECT_NAME=" + Literal(d.table) +
+				    " ORDER BY DEPENDENT_OBJECT_TYPE,DEPENDENT_SCHEMA_NAME,DEPENDENT_OBJECT_NAME LIMIT 16");
+				for (const auto &dep : deps) {
+					std::fprintf(stderr,
+					             "[hana_guarded_crud] trigger_dep base_schema=%s base_name=%s base_type=%s "
+					             "dep_schema=%s dep_name=%s dep_type=%s dependency_type=%s\n",
+					             DiagQuote(dep[0]).c_str(), DiagQuote(dep[1]).c_str(), DiagQuote(dep[2]).c_str(),
+					             DiagQuote(dep[3]).c_str(), DiagQuote(dep[4]).c_str(), DiagQuote(dep[5]).c_str(),
+					             DiagQuote(dep[6]).c_str());
+				}
+			} catch (...) {
+			}
+		}
+		std::fflush(stderr);
+		// Clear any error/source captured by optional diagnostic queries so the rejection contract stays unchanged.
+		s.error.clear();
+		s.source = GuardedODBCSourceError{};
 		Reject();
+	}
 	stage = "source_indexes";
 	auto indexes = s.Rows("SELECT INDEX_NAME,TO_VARCHAR(INDEX_OID),INDEX_TYPE,COALESCE(CONSTRAINT,'_'),"
 	                      "COALESCE(STORAGE_TYPE,'_') FROM SYS.INDEXES WHERE " +
