@@ -13,6 +13,7 @@
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "storage/odbc_catalog.hpp"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -283,9 +284,16 @@ public:
 				char value[4096] = {0};
 				SQLLEN len = 0;
 				Check(SQLGetData(stmt.get(), col, SQL_C_CHAR, value, sizeof(value), &len));
-				if (len == SQL_NULL_DATA || len < 0 || len >= sizeof(value))
-					Reject();
-				row.emplace_back(value, static_cast<size_t>(len));
+				if (len == SQL_NTS) {
+					auto n = static_cast<size_t>(std::find(value, value + sizeof(value), '\0') - value);
+					if (n >= sizeof(value))
+						Reject();
+					row.emplace_back(value, n);
+				} else {
+					if (len == SQL_NULL_DATA || len < 0 || static_cast<size_t>(len) >= sizeof(value))
+						Reject();
+					row.emplace_back(value, static_cast<size_t>(len));
+				}
 				bytes += row.back().size();
 				if (bytes > 1024 * 1024)
 					Reject();
@@ -636,24 +644,30 @@ static string Metadata(Session &s, const Data &d, string &stage) {
 		if (pk_cols.size() == 1)
 			single_pk_cols.insert(pk_cols[0]);
 	}
+	stage = "source_references";
 	auto refs = s.Rows(
 	    "SELECT SCHEMA_NAME,TABLE_NAME,CONSTRAINT_NAME,COALESCE(TO_VARCHAR(POSITION),'0'),"
 	    "COALESCE(COLUMN_NAME,''),COALESCE(REFERENCED_SCHEMA_NAME,''),COALESCE(REFERENCED_TABLE_NAME,''),"
-	    "COALESCE(REFERENCED_COLUMN_NAME,''),COALESCE(UPDATE_RULE,''),COALESCE(DELETE_RULE,''),"
-	    "COALESCE(IS_ENFORCED,''),COALESCE(IS_VALIDATED,''),COALESCE(CHECK_TIME,'') "
+	    "COALESCE(REFERENCED_COLUMN_NAME,''),COALESCE(TO_VARCHAR(UPDATE_RULE),''),"
+	    "COALESCE(TO_VARCHAR(DELETE_RULE),''),COALESCE(TO_VARCHAR(IS_ENFORCED),''),"
+	    "COALESCE(TO_VARCHAR(IS_VALIDATED),''),COALESCE(TO_VARCHAR(CHECK_TIME),'') "
 	    "FROM SYS.REFERENTIAL_CONSTRAINTS WHERE (" +
 	    filter + ") OR (REFERENCED_SCHEMA_NAME=" + Literal(d.schema) +
 	    " AND REFERENCED_TABLE_NAME=" + Literal(d.table) +
 	    ") ORDER BY SCHEMA_NAME,TABLE_NAME,CONSTRAINT_NAME,COALESCE(POSITION,0)");
 	for (const auto &r : refs) {
-		auto upd = StringUtil::Upper(r[8]);
-		auto del = StringUtil::Upper(r[9]);
-		auto check_time = StringUtil::Upper(r[12]);
-		if (r[10] != "TRUE" || r[11] != "TRUE" || (check_time != "IMMEDIATE" && check_time != "INITIALLY_IMMEDIATE") ||
-		    (!upd.empty() && upd != "RESTRICT" && upd != "NO ACTION") ||
-		    (!del.empty() && del != "RESTRICT" && del != "NO ACTION"))
+		auto upd = StringUtil::Upper(Trimmed(r[8]));
+		auto del = StringUtil::Upper(Trimmed(r[9]));
+		auto enforced = StringUtil::Upper(Trimmed(r[10]));
+		auto validated = StringUtil::Upper(Trimmed(r[11]));
+		auto check_time = StringUtil::Upper(Trimmed(r[12]));
+		if (enforced != "TRUE" || validated != "TRUE" ||
+		    (check_time != "IMMEDIATE" && check_time != "INITIALLY_IMMEDIATE" && check_time != "INITIALLY IMMEDIATE") ||
+		    (!upd.empty() && upd != "RESTRICT" && upd != "NO ACTION" && upd != "NO_ACTION") ||
+		    (!del.empty() && del != "RESTRICT" && del != "NO ACTION" && del != "NO_ACTION"))
 			Reject();
 	}
+	stage = "source_triggers";
 	if (s.Scalar("SELECT TO_VARCHAR(COUNT(*)) FROM SYS.TRIGGERS WHERE SUBJECT_TABLE_SCHEMA=" + Literal(d.schema) +
 	             " AND SUBJECT_TABLE_NAME=" + Literal(d.table)) != "0")
 		Reject();

@@ -168,7 +168,8 @@ inline string ODBCVendorMetadataBatchSQL(ODBCDialect dialect, const string &cate
 			       schema + " AND c.TABLE_NAME IN " + table +
 			       " UNION ALL SELECT SCHEMA_NAME,TABLE_NAME,CONSTRAINT_NAME,'F',"
 			       "POSITION,COLUMN_NAME,'',IS_ENFORCED,IS_VALIDATED,'','',"
-			       "CASE WHEN UPPER(CHECK_TIME) IN ('IMMEDIATE','INITIALLY_IMMEDIATE') THEN 'IMMEDIATE' WHEN UPPER(CHECK_TIME) IN ('DEFERRED','INITIALLY_DEFERRED') THEN 'DEFERRED' ELSE '' END,"
+			       "CASE WHEN UPPER(TRIM(CHECK_TIME)) IN ('IMMEDIATE','INITIALLY_IMMEDIATE','INITIALLY IMMEDIATE') THEN 'IMMEDIATE' "
+			       "WHEN UPPER(TRIM(CHECK_TIME)) IN ('DEFERRED','INITIALLY_DEFERRED','INITIALLY DEFERRED') THEN 'DEFERRED' ELSE '' END,"
 			       "SCHEMA_NAME,'0' "
 			       "FROM SYS.REFERENTIAL_CONSTRAINTS WHERE SCHEMA_NAME=" +
 			       schema + " AND TABLE_NAME IN " + table + " ORDER BY 2,3,5";
@@ -193,10 +194,12 @@ inline string ODBCVendorMetadataBatchSQL(ODBCDialect dialect, const string &cate
 			       "UNION ALL "
 			       "SELECT SCHEMA_NAME,TABLE_NAME,CONSTRAINT_NAME,'F' AS KIND,POSITION AS POS,COLUMN_NAME,"
 			       "REFERENCED_SCHEMA_NAME,REFERENCED_TABLE_NAME,REFERENCED_COLUMN_NAME,"
-			       "CASE UPPER(COALESCE(UPDATE_RULE,'')) WHEN 'CASCADE' THEN 'cascade' WHEN 'RESTRICT' THEN 'restrict' "
-			       "WHEN 'SET NULL' THEN 'set_null' WHEN 'SET DEFAULT' THEN 'set_default' ELSE 'no_action' END,"
-			       "CASE UPPER(COALESCE(DELETE_RULE,'')) WHEN 'CASCADE' THEN 'cascade' WHEN 'RESTRICT' THEN 'restrict' "
-			       "WHEN 'SET NULL' THEN 'set_null' WHEN 'SET DEFAULT' THEN 'set_default' ELSE 'no_action' END "
+			       "CASE UPPER(TRIM(COALESCE(UPDATE_RULE,''))) WHEN 'CASCADE' THEN 'cascade' WHEN 'RESTRICT' THEN 'restrict' "
+			       "WHEN 'SET NULL' THEN 'set_null' WHEN 'SET_NULL' THEN 'set_null' "
+			       "WHEN 'SET DEFAULT' THEN 'set_default' WHEN 'SET_DEFAULT' THEN 'set_default' ELSE 'no_action' END,"
+			       "CASE UPPER(TRIM(COALESCE(DELETE_RULE,''))) WHEN 'CASCADE' THEN 'cascade' WHEN 'RESTRICT' THEN 'restrict' "
+			       "WHEN 'SET NULL' THEN 'set_null' WHEN 'SET_NULL' THEN 'set_null' "
+			       "WHEN 'SET DEFAULT' THEN 'set_default' WHEN 'SET_DEFAULT' THEN 'set_default' ELSE 'no_action' END "
 			       "FROM SYS.REFERENTIAL_CONSTRAINTS WHERE SCHEMA_NAME=" +
 			       schema + " AND TABLE_NAME IN " + table +
 			       ") sub ORDER BY sub.TABLE_NAME,sub.CONSTRAINT_NAME,sub.POS";
