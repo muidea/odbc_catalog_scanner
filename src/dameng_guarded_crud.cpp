@@ -920,10 +920,13 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	                      "GENERATED,COALESCE(FUNCIDX_STATUS,'_') FROM " +
 	                      view("INDEXES") + " WHERE " +
 	                      index_filter + " ORDER BY OWNER,INDEX_NAME");
-	for (auto &i : indexes)
-		if (i[0] != d.schema || (i[2] != "NORMAL" && i[2] != "CLUSTER") || i[3] != "VALID" ||
+	for (auto &i : indexes) {
+		bool allowed_type = (i[2] == "NORMAL" || i[2] == "CLUSTER") ||
+		                    (!outgoing_fk_names.empty() && i[2] == "VIRTUAL" && i[4] == "NONUNIQUE" && i[7] == "Y");
+		if (i[0] != d.schema || !allowed_type || i[3] != "VALID" ||
 		    (i[4] != "UNIQUE" && i[4] != "NONUNIQUE") || i[5] != "NO" || i[6] != "N" || i[8] != "_")
 			Reject();
+	}
 	stage = "source_index_columns";
 	auto index_cols = s.Rows("SELECT INDEX_OWNER,INDEX_NAME,COLUMN_NAME,COLUMN_POSITION,COALESCE(DESCEND,'_') FROM " +
 	                         view("IND_COLUMNS") + " WHERE " + index_filter +

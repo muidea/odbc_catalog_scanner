@@ -648,7 +648,8 @@ static string Metadata(Session &s, const Data &d, string &stage) {
 	for (const auto &r : refs) {
 		auto upd = StringUtil::Upper(r[8]);
 		auto del = StringUtil::Upper(r[9]);
-		if (r[10] != "TRUE" || r[11] != "TRUE" || r[12] != "IMMEDIATE" ||
+		auto check_time = StringUtil::Upper(r[12]);
+		if (r[10] != "TRUE" || r[11] != "TRUE" || (check_time != "IMMEDIATE" && check_time != "INITIALLY_IMMEDIATE") ||
 		    (!upd.empty() && upd != "RESTRICT" && upd != "NO ACTION") ||
 		    (!del.empty() && del != "RESTRICT" && del != "NO ACTION"))
 			Reject();
