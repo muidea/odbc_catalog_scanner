@@ -65,6 +65,15 @@ TableFunction ODBCTableEntry::GetScanFunction(ClientContext &context, unique_ptr
 	    !filter_pushdown_setting.IsNull()) {
 		fn.filter_pushdown = BooleanValue::Get(filter_pushdown_setting);
 	}
+	if (fn.filter_pushdown) {
+		for (const auto &column : columns.Logical()) {
+			if (column.GetType().id() == LogicalTypeId::VARCHAR &&
+			    StringType::GetCollation(column.GetType()) == "odbc_exact_numeric") {
+				fn.filter_pushdown = false;
+				break;
+			}
+		}
+	}
 	return fn;
 }
 

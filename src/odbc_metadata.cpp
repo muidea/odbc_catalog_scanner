@@ -109,12 +109,6 @@ static unique_ptr<FunctionData> ODBCMetadataBind(ClientContext &context, TableFu
 		    EntryLookupInfo(CatalogType::SCHEMA_ENTRY, QualifiedName(Identifier(schema_filter))),
 		    OnEntryNotFound::RETURN_NULL);
 		if (!schema) {
-			auto default_schema_opt = odbc_catalog.GetDefaultSchema();
-			string default_schema =
-			    default_schema_opt.has_value() ? default_schema_opt->GetIdentifierName() : string();
-			if (!default_schema.empty() && StringUtil::CIEquals(schema_filter, default_schema)) {
-				return std::move(bind_data);
-			}
 			throw BinderException("Schema with name \"%s\" not found", schema_filter);
 		}
 		ODBCMetadataAppendSchema(context, *bind_data, *schema, true);

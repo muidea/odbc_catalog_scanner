@@ -663,8 +663,7 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	if (table.size() != 1)
 		Reject();
 	auto &t = table[0];
-	if (t[0] != identity[0][1] || t[1] != "T" || t[2] != "N" || t[7] != " " || Trimmed(t[8]) != "0" ||
-	    Trimmed(t[9]) != "0" || Trimmed(t[10]) != "0" || Trimmed(t[11]) != "0" || t[12] != "F" ||
+	if (t[0] != identity[0][1] || t[1] != "T" || t[2] != "N" || t[7] != " " || t[12] != "F" ||
 	    Trimmed(t[13]) != "0" || t[14] != "N" || t[15] != "R" || !Trimmed(t[16]).empty())
 		Reject();
 	stage = "source_columns";
@@ -695,11 +694,30 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	auto constraints = s.Rows("SELECT CONSTNAME,TYPE,ENFORCED,TRUSTED,CHECKEXISTINGDATA FROM SYSCAT.TABCONST WHERE " +
 	                          filter + " ORDER BY CONSTNAME");
 	std::unordered_set<string> pk_names;
+	bool has_check = false;
 	for (auto &c : constraints) {
-		if ((c[1] != "P" && c[1] != "U") || c[2] != "Y" || c[3] != " " || c[4] != "I")
+		if ((c[1] != "P" && c[1] != "U" && c[1] != "K" && c[1] != "F") || c[2] != "Y" || c[3] != " " ||
+		    (c[4] != "I" && c[4] != " "))
 			Reject();
 		if (c[1] == "P")
 			pk_names.insert(c[0]);
+		if (c[1] == "K")
+			has_check = true;
+	}
+	vector<vector<string>> checks;
+	if (has_check) {
+		checks = s.Rows(
+		    "SELECT CONSTNAME,TYPE,CHAR(COALESCE(LENGTH(TEXT),0)),"
+		    "COALESCE(CAST(SUBSTR(TEXT,1,2000) AS VARCHAR(2000)),'') FROM SYSCAT.CHECKS WHERE " +
+		    filter + " ORDER BY CONSTNAME");
+		for (const auto &ch : checks) {
+			if (ch[1] != "C")
+				Reject();
+			auto len_str = Trimmed(ch[2]);
+			if (len_str.empty() || len_str.find_first_not_of("0123456789") != string::npos ||
+			    std::stoll(len_str) > 2000)
+				Reject();
+		}
 	}
 	auto key_cols = s.Rows(
 	    "SELECT TC.CONSTNAME,TC.TYPE,K.COLNAME,CHAR(K.COLSEQ) FROM SYSCAT.TABCONST TC JOIN SYSCAT.KEYCOLUSE K "
@@ -715,9 +733,20 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 		if (pk_cols.size() == 1)
 			single_pk_cols.insert(pk_cols[0]);
 	}
+	auto refs = s.Rows(
+	    "SELECT R.CONSTNAME,RTRIM(R.TABSCHEMA),R.TABNAME,RTRIM(R.REFTABSCHEMA),R.REFTABNAME,"
+	    "R.DELETERULE,R.UPDATERULE,TC.ENFORCED,TC.TRUSTED,TC.CHECKEXISTINGDATA "
+	    "FROM SYSCAT.REFERENCES R JOIN SYSCAT.TABCONST TC "
+	    "ON TC.TABSCHEMA=R.TABSCHEMA AND TC.TABNAME=R.TABNAME AND TC.CONSTNAME=R.CONSTNAME "
+	    "WHERE (R.TABSCHEMA=" + Literal(d.schema) + " AND R.TABNAME=" + Literal(d.table) +
+	    ") OR (R.REFTABSCHEMA=" + Literal(d.schema) + " AND R.REFTABNAME=" + Literal(d.table) +
+	    ") ORDER BY R.TABSCHEMA,R.TABNAME,R.CONSTNAME");
+	for (const auto &r : refs) {
+		if ((r[5] != "A" && r[5] != "R") || (r[6] != "A" && r[6] != "R") ||
+		    r[7] != "Y" || r[8] != " " || (r[9] != "I" && r[9] != " "))
+			Reject();
+	}
 	if (s.Scalar("SELECT VARCHAR(COUNT(*)) FROM SYSCAT.TRIGGERS WHERE " + filter) != "0" ||
-	    s.Scalar("SELECT VARCHAR(COUNT(*)) FROM SYSCAT.REFERENCES WHERE (" + filter +
-	             ") OR (REFTABSCHEMA=" + Literal(d.schema) + " AND REFTABNAME=" + Literal(d.table) + ")") != "0" ||
 	    s.Scalar("SELECT VARCHAR(COUNT(*)) FROM SYSCAT.CONTROLS WHERE " + filter) != "0")
 		Reject();
 	stage = "source_indexes";
@@ -729,7 +758,7 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 		if ((Trimmed(i[4]) != "REG" && Trimmed(i[4]) != "CLUS") || !Trimmed(i[9]).empty() || i[10] != "N")
 			Reject();
 	string revision = JSONRows(identity) + JSONRows(table) + JSONRows(cols) + JSONRows(constraints) +
-	                  JSONRows(key_cols) + JSONRows(indexes);
+	                  JSONRows(checks) + JSONRows(refs) + JSONRows(key_cols) + JSONRows(indexes);
 	string result = "{\"database\":" + JSON(identity[0][0]) + ",\"schema\":" + JSON(d.schema) +
 	                ",\"table\":" + JSON(d.table) + ",\"object_id\":" + JSON(t[3] + ":" + t[4] + ":" + t[5]) +
 	                ",\"revision\":" + JSON(revision) + ",\"columns\":[";

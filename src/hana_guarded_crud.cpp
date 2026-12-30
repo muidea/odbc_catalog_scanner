@@ -8,11 +8,13 @@
 #include "duckdb.hpp"
 #include "guarded_odbc_source_error.hpp"
 #include "hana_default_utils.hpp"
+#include "hana_trigger_utils.hpp"
 #include "odbc_guarded_row_count.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "storage/odbc_catalog.hpp"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -20,6 +22,7 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 namespace duckdb {
 namespace {
@@ -283,9 +286,16 @@ public:
 				char value[4096] = {0};
 				SQLLEN len = 0;
 				Check(SQLGetData(stmt.get(), col, SQL_C_CHAR, value, sizeof(value), &len));
-				if (len == SQL_NULL_DATA || len < 0 || len >= sizeof(value))
-					Reject();
-				row.emplace_back(value, static_cast<size_t>(len));
+				if (len == SQL_NTS) {
+					auto n = static_cast<size_t>(std::find(value, value + sizeof(value), '\0') - value);
+					if (n >= sizeof(value))
+						Reject();
+					row.emplace_back(value, n);
+				} else {
+					if (len == SQL_NULL_DATA || len < 0 || static_cast<size_t>(len) >= sizeof(value))
+						Reject();
+					row.emplace_back(value, static_cast<size_t>(len));
+				}
 				bytes += row.back().size();
 				if (bytes > 1024 * 1024)
 					Reject();
@@ -665,12 +675,19 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	}
 	stage = "source_constraints";
 	auto constraints =
-	    s.Rows("SELECT CONSTRAINT_NAME,COLUMN_NAME,TO_VARCHAR(POSITION),IS_PRIMARY_KEY,IS_UNIQUE_KEY,"
-	           "COALESCE(CHECK_CONDITION,'_') FROM SYS.CONSTRAINTS WHERE " +
-	           filter + " ORDER BY CONSTRAINT_NAME,POSITION");
+	    s.Rows("SELECT CONSTRAINT_NAME,COALESCE(COLUMN_NAME,''),COALESCE(TO_VARCHAR(POSITION),'0'),"
+	           "IS_PRIMARY_KEY,IS_UNIQUE_KEY,COALESCE(CHECK_CONDITION,'_'),"
+	           "CASE WHEN LENGTH(COALESCE(CHECK_CONDITION,''))>3900 THEN '1' ELSE '0' END "
+	           "FROM SYS.CONSTRAINTS WHERE " +
+	           filter + " ORDER BY CONSTRAINT_NAME,COALESCE(POSITION,0),COALESCE(COLUMN_NAME,'')");
 	std::unordered_set<string> pk_names;
 	for (auto &c : constraints) {
-		if ((c[3] != "TRUE" && c[4] != "TRUE") || c[5] != "_")
+		if (c[6] != "0")
+			Reject();
+		bool is_pk = (c[3] == "TRUE" && (c[4] == "TRUE" || c[4] == "FALSE") && c[5] == "_");
+		bool is_uk = (c[3] == "FALSE" && c[4] == "TRUE" && c[5] == "_");
+		bool is_check = (c[3] == "FALSE" && c[4] == "FALSE" && c[5] != "_");
+		if (!is_pk && !is_uk && !is_check)
 			Reject();
 		if (c[3] == "TRUE")
 			pk_names.insert(c[0]);
@@ -685,12 +702,69 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 		if (pk_cols.size() == 1)
 			single_pk_cols.insert(pk_cols[0]);
 	}
-	if (s.Scalar("SELECT TO_VARCHAR(COUNT(*)) FROM SYS.TRIGGERS WHERE SUBJECT_TABLE_SCHEMA=" + Literal(d.schema) +
-	             " AND SUBJECT_TABLE_NAME=" + Literal(d.table)) != "0" ||
-	    s.Scalar("SELECT TO_VARCHAR(COUNT(*)) FROM SYS.REFERENTIAL_CONSTRAINTS WHERE (" + filter +
-	             ") OR (REFERENCED_SCHEMA_NAME=" + Literal(d.schema) +
-	             " AND REFERENCED_TABLE_NAME=" + Literal(d.table) + ")") != "0")
-		Reject();
+	stage = "source_references";
+	auto refs = s.Rows(
+	    "SELECT SCHEMA_NAME,TABLE_NAME,CONSTRAINT_NAME,COALESCE(TO_VARCHAR(POSITION),'0'),"
+	    "COALESCE(COLUMN_NAME,''),COALESCE(REFERENCED_SCHEMA_NAME,''),COALESCE(REFERENCED_TABLE_NAME,''),"
+	    "COALESCE(REFERENCED_COLUMN_NAME,''),COALESCE(TO_VARCHAR(UPDATE_RULE),''),"
+	    "COALESCE(TO_VARCHAR(DELETE_RULE),''),COALESCE(TO_VARCHAR(IS_ENFORCED),''),"
+	    "COALESCE(TO_VARCHAR(IS_VALIDATED),''),COALESCE(TO_VARCHAR(CHECK_TIME),'') "
+	    "FROM SYS.REFERENTIAL_CONSTRAINTS WHERE (" +
+	    filter + ") OR (REFERENCED_SCHEMA_NAME=" + Literal(d.schema) +
+	    " AND REFERENCED_TABLE_NAME=" + Literal(d.table) +
+	    ") ORDER BY SCHEMA_NAME,TABLE_NAME,CONSTRAINT_NAME,COALESCE(POSITION,0)");
+	for (const auto &r : refs) {
+		auto upd = StringUtil::Upper(Trimmed(r[8]));
+		auto del = StringUtil::Upper(Trimmed(r[9]));
+		auto enforced = StringUtil::Upper(Trimmed(r[10]));
+		auto validated = StringUtil::Upper(Trimmed(r[11]));
+		auto check_time = StringUtil::Upper(Trimmed(r[12]));
+		if (enforced != "TRUE" || validated != "TRUE" ||
+		    (check_time != "IMMEDIATE" && check_time != "INITIALLY_IMMEDIATE" && check_time != "INITIALLY IMMEDIATE") ||
+		    (!upd.empty() && upd != "RESTRICT" && upd != "NO ACTION" && upd != "NO_ACTION") ||
+		    (!del.empty() && del != "RESTRICT" && del != "NO ACTION" && del != "NO_ACTION"))
+			Reject();
+	}
+	stage = "source_triggers";
+	auto triggers = s.Rows(
+	    "SELECT COALESCE(SCHEMA_NAME,''),COALESCE(TRIGGER_NAME,''),COALESCE(TO_VARCHAR(TRIGGER_OID),'0'),"
+	    "COALESCE(TRIGGER_ACTION_TIME,''),COALESCE(TRIGGER_EVENT,''),COALESCE(TRIGGERED_ACTION_LEVEL,''),"
+	    "COALESCE(IS_VALID,''),COALESCE(IS_ENABLED,'') FROM SYS.TRIGGERS WHERE SUBJECT_TABLE_SCHEMA=" +
+	    Literal(d.schema) + " AND SUBJECT_TABLE_NAME=" + Literal(d.table) +
+	    " ORDER BY SCHEMA_NAME,TRIGGER_NAME");
+	if (!triggers.empty()) {
+		if (refs.empty() || triggers.size() > 256)
+			Reject();
+		string dep_filter;
+		for (idx_t idx = 0; idx < triggers.size(); idx++) {
+			if (idx > 0)
+				dep_filter += " OR ";
+			dep_filter += "(DEPENDENT_SCHEMA_NAME=" + Literal(triggers[idx][0]) +
+			              " AND DEPENDENT_OBJECT_NAME=" + Literal(triggers[idx][1]) + ")";
+		}
+		auto dep_rows = s.Rows(
+		    "SELECT COALESCE(DEPENDENT_SCHEMA_NAME,''),COALESCE(DEPENDENT_OBJECT_NAME,''),"
+		    "COALESCE(BASE_SCHEMA_NAME,''),COALESCE(BASE_OBJECT_NAME,'') FROM SYS.OBJECT_DEPENDENCIES "
+		    "WHERE BASE_OBJECT_TYPE='TABLE' AND DEPENDENT_OBJECT_TYPE='TRIGGER' AND DEPENDENCY_TYPE=1 AND (" +
+		    dep_filter +
+		    ") ORDER BY DEPENDENT_SCHEMA_NAME,DEPENDENT_OBJECT_NAME,BASE_SCHEMA_NAME,BASE_OBJECT_NAME");
+		std::unordered_map<string, std::unordered_set<string>> trigger_table_deps;
+		for (const auto &dr : dep_rows) {
+			trigger_table_deps[dr[0] + "\x1f" + dr[1]].insert(dr[2] + "\x1f" + dr[3]);
+		}
+		vector<HanaValidatedFKRef> fk_refs;
+		fk_refs.reserve(refs.size());
+		for (const auto &r : refs) {
+			fk_refs.push_back({r[0], r[1], r[2], r[5], r[6]});
+		}
+		vector<HanaTriggerRow> trig_rows;
+		trig_rows.reserve(triggers.size());
+		for (const auto &tr : triggers) {
+			trig_rows.push_back({tr[0], tr[1], tr[2], tr[3], tr[4], tr[5], tr[6], tr[7]});
+		}
+		if (!ValidateHanaTableTriggers(d.schema, d.table, fk_refs, trig_rows, trigger_table_deps))
+			Reject();
+	}
 	stage = "source_indexes";
 	auto indexes = s.Rows("SELECT INDEX_NAME,TO_VARCHAR(INDEX_OID),INDEX_TYPE,COALESCE(CONSTRAINT,'_'),"
 	                      "COALESCE(STORAGE_TYPE,'_') FROM SYS.INDEXES WHERE " +
@@ -698,7 +772,8 @@ static string Metadata(Session &s, const Data &d, string &stage, std::unordered_
 	for (auto &i : indexes)
 		if (!IsAllowedHanaIndexType(i[2]))
 			Reject();
-	string revision = JSONRows(identity) + JSONRows(table) + JSONRows(cols) + JSONRows(constraints) + JSONRows(indexes);
+	string revision = JSONRows(identity) + JSONRows(table) + JSONRows(cols) + JSONRows(constraints) +
+	                  JSONRows(refs) + JSONRows(triggers) + JSONRows(indexes);
 	string result = "{\"database\":" + JSON(identity[0][0]) + ",\"schema\":" + JSON(d.schema) +
 	                ",\"table\":" + JSON(d.table) + ",\"table_type\":" + JSON(t[1]) +
 	                ",\"object_id\":" + JSON(t[0] + ":" + t[16]) + ",\"revision\":" + JSON(revision) +
