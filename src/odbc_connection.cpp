@@ -381,7 +381,7 @@ void ODBCConnection::DescribeQuery(const string &query, vector<string> &names, v
 	}
 	if (fallback_zero_row) {
 		auto stripped = StripTrailingSemicolonsODBC(query);
-		auto desc_sql = "SELECT * FROM (" + stripped + ") AS __fqe_desc WHERE 1=0";
+		auto desc_sql = "SELECT * FROM (" + stripped + ") AS fqe_desc WHERE 1=0";
 		auto res = Query(desc_sql, ODBCResultStreaming::FORCE_MATERIALIZATION, {}, context);
 		for (auto &field : res->Fields()) {
 			names.push_back(field.name);
