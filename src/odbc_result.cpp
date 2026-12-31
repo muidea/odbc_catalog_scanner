@@ -171,8 +171,12 @@ static bool TransferNumericAsText(const string &type_name) {
 }
 
 static vector<ODBCField> ReadFields(const std::string &query, SQLHSTMT stmt, const ODBCTypeConfig &type_config,
-                                    SQLHDBC source_connection, const vector<LogicalType> &expected_types) {
+                                    SQLHDBC source_connection, const vector<LogicalType> &expected_types,
+                                    const ODBCStatementCancelGuard *cancel_guard = nullptr) {
 	vector<ODBCField> fields;
+	if (cancel_guard) {
+		cancel_guard->ThrowIfInterrupted();
+	}
 	SQLSMALLINT num_cols;
 	SQLRETURN retcode = SQLNumResultCols(stmt, &num_cols);
 
@@ -185,6 +189,9 @@ static vector<ODBCField> ReadFields(const std::string &query, SQLHSTMT stmt, con
 
 	fields.reserve(num_cols);
 	for (SQLSMALLINT i = 0; i < num_cols; i++) {
+		if (cancel_guard) {
+			cancel_guard->ThrowIfInterrupted();
+		}
 		SQLCHAR col_name[256];
 		SQLCHAR type_name_buffer[256] = {};
 		SQLSMALLINT name_len = 0, data_type = 0, decimal_digits = 0, nullable = 0;
@@ -340,17 +347,24 @@ static size_t TextPayloadLength(const vector<char> &buffer, SQLSMALLINT c_type) 
 }
 
 static void ReadUnboundVariableData(vector<ODBCField> &fields, SQLHSTMT stmt, const string &query,
-                                    SQLHDBC source_connection, const string &fallback_product) {
+                                    SQLHDBC source_connection, const string &fallback_product,
+                                    const ODBCStatementCancelGuard *cancel_guard = nullptr) {
 	static constexpr size_t CHUNK_SIZE = 8192;
 	static constexpr size_t MAX_VALUE_SIZE = MAX_BIND_BUFFER_SIZE * 16;
 	vector<char> buffer(CHUNK_SIZE);
 	for (idx_t i = 0; i < fields.size(); i++) {
+		if (cancel_guard) {
+			cancel_guard->ThrowIfInterrupted();
+		}
 		auto &field = fields[i];
 		if (field.column_bound) {
 			continue;
 		}
 		field.value_buffer.clear();
 		while (true) {
+			if (cancel_guard) {
+				cancel_guard->ThrowIfInterrupted();
+			}
 			memset(buffer.data(), 0, buffer.size());
 			SQLLEN indicator = UnwrittenIndicator();
 			auto retcode = SQLGetData(stmt, static_cast<SQLUSMALLINT>(i + 1), field.c_type, buffer.data(),
@@ -431,11 +445,12 @@ ODBCResult::ODBCResult(const std::string &query_p, ODBCStatementPtr stmt_p, ODBC
 
 	try {
 		{
-			ODBCStatementCancelGuard cancel_guard(context_p, stmt.get(), 0);
+			ODBCStatementCancelGuard cancel_guard(context_p, stmt.get(), 0, "source_describe");
 			try {
 				cancel_guard.ThrowIfInterrupted();
 				this->fields = ReadFields(query, stmt.get(), type_config,
-				                          connection ? connection->GetConn() : SQL_NULL_HDBC, expected_types_p);
+				                          connection ? connection->GetConn() : SQL_NULL_HDBC, expected_types_p,
+				                          &cancel_guard);
 
 				if (fields.empty()) {
 					SQLSMALLINT num_cols;
@@ -443,7 +458,8 @@ ODBCResult::ODBCResult(const std::string &query_p, ODBCStatementPtr stmt_p, ODBC
 					cancel_guard.ThrowIfInterrupted();
 					if (SQL_SUCCEEDED(retcode) && num_cols > 0) {
 						this->fields = ReadFields(query, stmt.get(), type_config,
-						                          connection ? connection->GetConn() : SQL_NULL_HDBC, expected_types_p);
+						                          connection ? connection->GetConn() : SQL_NULL_HDBC, expected_types_p,
+						                          &cancel_guard);
 					}
 				}
 
@@ -453,6 +469,7 @@ ODBCResult::ODBCResult(const std::string &query_p, ODBCStatementPtr stmt_p, ODBC
 					this->data_chunk.Initialize(Allocator::DefaultAllocator(), ltypes);
 
 					if (!is_streaming) {
+						cancel_guard.SetStage("source_fetch");
 						cancel_guard.ThrowIfInterrupted();
 						ReadAllData(cancel_guard);
 					}
@@ -487,6 +504,7 @@ void ODBCResult::ReadAllData(ODBCStatementCancelGuard &cancel_guard) {
 		return;
 	}
 
+	cancel_guard.SetStage("source_fetch");
 	try {
 		// 循环读取所有数据，直到没有更多行
 		while (true) {
@@ -498,7 +516,8 @@ void ODBCResult::ReadAllData(ODBCStatementCancelGuard &cancel_guard) {
 
 			idx_t r = 0;
 			for (; r < STANDARD_VECTOR_SIZE; r++) {
-				if (!FetchNext()) {
+				cancel_guard.ThrowIfInterrupted();
+				if (!FetchNext(&cancel_guard)) {
 					cancel_guard.ThrowIfInterrupted();
 					break;
 				}
@@ -543,9 +562,12 @@ ODBCResult::~ODBCResult() {
 	}
 }
 
-void ODBCResult::HandleTruncatedData() {
+void ODBCResult::HandleTruncatedData(const ODBCStatementCancelGuard *cancel_guard) {
 	static constexpr size_t MAX_VALUE_SIZE = MAX_BIND_BUFFER_SIZE * 16;
 	for (idx_t i = 0; i < fields.size(); i++) {
+		if (cancel_guard) {
+			cancel_guard->ThrowIfInterrupted();
+		}
 		auto &field = fields[i];
 		if (!field.column_bound || field.bind_length == SQL_NULL_DATA) {
 			continue;
@@ -565,6 +587,9 @@ void ODBCResult::HandleTruncatedData() {
 		field.value_buffer.assign(field.bind_buffer.data(), field.bind_buffer.data() + capacity);
 		vector<char> buffer(8192);
 		while (true) {
+			if (cancel_guard) {
+				cancel_guard->ThrowIfInterrupted();
+			}
 			std::fill(buffer.begin(), buffer.end(), 0);
 			SQLLEN indicator = UnwrittenIndicator();
 			auto status = SQLGetData(stmt.get(), static_cast<SQLUSMALLINT>(i + 1), field.c_type, buffer.data(),
@@ -619,10 +644,11 @@ DataChunk &ODBCResult::NextChunk(ClientContext *context) {
 
 		idx_t r = 0;
 		{
-			ODBCStatementCancelGuard cancel_guard(context, stmt.get(), 0);
+			ODBCStatementCancelGuard cancel_guard(context, stmt.get(), 0, "source_fetch");
 			try {
 				for (; r < STANDARD_VECTOR_SIZE; r++) {
-					if (!FetchNext()) {
+					cancel_guard.ThrowIfInterrupted();
+					if (!FetchNext(&cancel_guard)) {
 						cancel_guard.ThrowIfInterrupted();
 						stream_exhausted = true;
 						break;
@@ -661,9 +687,12 @@ DataChunk &ODBCResult::NextChunk(ClientContext *context) {
 	return data_chunk;
 }
 
-bool ODBCResult::FetchNext() {
+bool ODBCResult::FetchNext(const ODBCStatementCancelGuard *cancel_guard) {
 	if (fields.empty()) {
 		return false;
+	}
+	if (cancel_guard) {
+		cancel_guard->ThrowIfInterrupted();
 	}
 
 	for (auto &f : fields) {
@@ -671,6 +700,9 @@ bool ODBCResult::FetchNext() {
 	}
 
 	SQLRETURN retcode = SQLFetch(stmt.get());
+	if (cancel_guard) {
+		cancel_guard->ThrowIfInterrupted();
+	}
 
 	if (retcode == SQL_ERROR) {
 		ThrowQueryODBCError(SQL_HANDLE_STMT, stmt.get(), connection ? connection->GetConn() : SQL_NULL_HDBC,
@@ -686,8 +718,9 @@ bool ODBCResult::FetchNext() {
 			field.bind_length = DecodeIndicator(field.bind_length);
 		}
 	}
-	ReadUnboundVariableData(fields, stmt.get(), query, connection ? connection->GetConn() : SQL_NULL_HDBC, ODBCFallbackProduct(type_config));
-	HandleTruncatedData();
+	ReadUnboundVariableData(fields, stmt.get(), query, connection ? connection->GetConn() : SQL_NULL_HDBC,
+	                        ODBCFallbackProduct(type_config), cancel_guard);
+	HandleTruncatedData(cancel_guard);
 
 	for (size_t i = 0; i < fields.size(); i++) {
 		fields[i].bind_is_null = (fields[i].bind_length == SQL_NULL_DATA);

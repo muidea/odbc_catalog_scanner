@@ -90,8 +90,8 @@ private:
 	vector<unique_ptr<DataChunk>> cached_chunks;
 	idx_t current_chunk_idx = 0;
 
-	bool FetchNext();
-	void HandleTruncatedData();
+	bool FetchNext(const ODBCStatementCancelGuard *cancel_guard = nullptr);
+	void HandleTruncatedData(const ODBCStatementCancelGuard *cancel_guard = nullptr);
 	void WriteToChunk(DataChunk &chunk, idx_t row);
 	void CheckColumnIdx(idx_t col);
 	void CheckNotNull(idx_t col);

@@ -115,7 +115,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 			ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, GetConn(), "source_prepare", query, ODBCFallbackProduct(type_config));
 		}
 
-		ODBCStatementCancelGuard cancel_guard(context, statement.get(), 0);
+		ODBCStatementCancelGuard cancel_guard(context, statement.get(), 0, "source_execute");
 		cancel_guard.ThrowIfInterrupted();
 		retcode = SQLExecDirectWithFallback(statement.get(), query);
 		if (!SQL_SUCCEEDED(retcode) && retcode != SQL_NO_DATA) {
@@ -131,7 +131,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 	// 对于预编译语句接口，调用者负责清理语句句柄
 	// 我们只需要确保在失败时抛出适当的异常
 
-	ODBCStatementCancelGuard cancel_guard(context, stmt, 0);
+	ODBCStatementCancelGuard cancel_guard(context, stmt, 0, params.empty() ? "source_execute" : "source_prepare");
 	cancel_guard.ThrowIfInterrupted();
 
 	if (params.empty()) {
@@ -158,6 +158,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 			affected_rows = -1;
 		}
 		SQLSMALLINT num_cols = 0;
+		cancel_guard.SetStage("source_num_result_cols");
 		SQLRETURN col_ret = SQLNumResultCols(stmt, &num_cols);
 		if (SQL_SUCCEEDED(col_ret) && num_cols > 0) {
 			affected_rows = -1;
@@ -192,6 +193,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 		}
 	}
 
+	cancel_guard.SetStage("source_execute");
 	retcode = SQLExecute(stmt);
 	if (retcode == SQL_NO_DATA) {
 		cancel_guard.ThrowIfInterrupted();
@@ -215,6 +217,7 @@ idx_t ODBCConnection::ODBCExecute(SQLHSTMT stmt, const string &query, vector<Val
 	// - DML queries (INSERT, UPDATE, DELETE) return >= 0
 	// But some ODBC drivers might return 0 for SELECT queries, so we need to check column count
 	SQLSMALLINT num_cols = 0;
+	cancel_guard.SetStage("source_num_result_cols");
 	SQLRETURN col_ret = SQLNumResultCols(stmt, &num_cols);
 	if (SQL_SUCCEEDED(col_ret) && num_cols > 0) {
 		// This is a SELECT query, force affected_rows to -1
@@ -274,12 +277,18 @@ unique_ptr<ODBCResult> ODBCConnection::QueryInternal(const string &query, vector
 
 		idx_t affected_rows = ODBCExecute(statement.get(), query, params, result_streaming, context);
 		SQLSMALLINT num_cols = 0;
-		retcode = SQLNumResultCols(statement.get(), &num_cols);
-		if (!SQL_SUCCEEDED(retcode)) {
-			num_cols = 0;
-		}
-		if (affected_rows == static_cast<idx_t>(-1) && num_cols == 0) {
+		{
+			ODBCStatementCancelGuard cancel_guard(context, statement.get(), 0, "source_num_result_cols");
+			cancel_guard.ThrowIfInterrupted();
 			retcode = SQLNumResultCols(statement.get(), &num_cols);
+			if (!SQL_SUCCEEDED(retcode)) {
+				num_cols = 0;
+			}
+			cancel_guard.ThrowIfInterrupted();
+			if (affected_rows == static_cast<idx_t>(-1) && num_cols == 0) {
+				retcode = SQLNumResultCols(statement.get(), &num_cols);
+			}
+			cancel_guard.ThrowIfInterrupted();
 		}
 
 		auto self = shared_from_this();
@@ -339,38 +348,48 @@ void ODBCConnection::DescribeQuery(const string &query, vector<string> &names, v
 		if (!SQL_SUCCEEDED(retcode)) {
 			ThrowQueryODBCError(SQL_HANDLE_DBC, hdbc, hdbc, "source_prepare", query, ODBCFallbackProduct(type_config));
 		}
-		ODBCStatementCancelGuard cancel_guard(context, statement.get(), 0);
-		cancel_guard.ThrowIfInterrupted();
-		retcode = SQLPrepareWithFallback(statement.get(), query);
-		if (!SQL_SUCCEEDED(retcode)) {
+		{
+			// Ensure cancel_guard drains any in-flight SQLCancelHandle before
+			// statement.reset() frees the ODBC statement handle.
+			ODBCStatementCancelGuard cancel_guard(context, statement.get(), 0, "source_prepare");
 			cancel_guard.ThrowIfInterrupted();
-			ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_prepare", query, ODBCFallbackProduct(type_config));
-		}
-		SQLSMALLINT num_cols = 0;
-		retcode = SQLNumResultCols(statement.get(), &num_cols);
-		if (!SQL_SUCCEEDED(retcode) || num_cols <= 0) {
-			fallback_zero_row = true;
-		} else {
-			for (SQLSMALLINT i = 0; i < num_cols; i++) {
-				SQLCHAR col_name[256] = {};
-				SQLCHAR type_name_buf[256] = {};
-				SQLSMALLINT name_len = 0, data_type = 0, decimal_digits = 0, nullable = 0, type_name_len = 0;
-				SQLULEN column_size = 0;
-				SQLLEN unused_attr = 0;
-				retcode = SQLDescribeCol(statement.get(), i + 1, col_name, sizeof(col_name), &name_len, &data_type,
-				                         &column_size, &decimal_digits, &nullable);
-				if (!SQL_SUCCEEDED(retcode)) {
-					ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_describe", query, ODBCFallbackProduct(type_config));
+			retcode = SQLPrepareWithFallback(statement.get(), query);
+			if (!SQL_SUCCEEDED(retcode)) {
+				cancel_guard.ThrowIfInterrupted();
+				ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_prepare", query, ODBCFallbackProduct(type_config));
+			}
+			cancel_guard.ThrowIfInterrupted();
+			SQLSMALLINT num_cols = 0;
+			cancel_guard.SetStage("source_num_result_cols");
+			retcode = SQLNumResultCols(statement.get(), &num_cols);
+			cancel_guard.ThrowIfInterrupted();
+			if (!SQL_SUCCEEDED(retcode) || num_cols <= 0) {
+				fallback_zero_row = true;
+			} else {
+				cancel_guard.SetStage("source_describe");
+				for (SQLSMALLINT i = 0; i < num_cols; i++) {
+					cancel_guard.ThrowIfInterrupted();
+					SQLCHAR col_name[256] = {};
+					SQLCHAR type_name_buf[256] = {};
+					SQLSMALLINT name_len = 0, data_type = 0, decimal_digits = 0, nullable = 0, type_name_len = 0;
+					SQLULEN column_size = 0;
+					SQLLEN unused_attr = 0;
+					retcode = SQLDescribeCol(statement.get(), i + 1, col_name, sizeof(col_name), &name_len, &data_type,
+					                         &column_size, &decimal_digits, &nullable);
+					if (!SQL_SUCCEEDED(retcode)) {
+						cancel_guard.ThrowIfInterrupted();
+						ThrowQueryODBCError(SQL_HANDLE_STMT, statement.get(), hdbc, "source_describe", query, ODBCFallbackProduct(type_config));
+					}
+					string type_name;
+					if (SQL_SUCCEEDED(SQLColAttribute(statement.get(), i + 1, SQL_DESC_TYPE_NAME, type_name_buf,
+					                                  sizeof(type_name_buf), &type_name_len, &unused_attr)) &&
+					    type_name_len > 0) {
+						type_name.assign(reinterpret_cast<char *>(type_name_buf), type_name_len);
+					}
+					names.emplace_back(reinterpret_cast<char *>(col_name), name_len > 0 ? name_len : 0);
+					types.push_back(
+					    ODBCTypes::ODBCToLogicalType(type_config, data_type, column_size, decimal_digits, type_name));
 				}
-				string type_name;
-				if (SQL_SUCCEEDED(SQLColAttribute(statement.get(), i + 1, SQL_DESC_TYPE_NAME, type_name_buf,
-				                                  sizeof(type_name_buf), &type_name_len, &unused_attr)) &&
-				    type_name_len > 0) {
-					type_name.assign(reinterpret_cast<char *>(type_name_buf), type_name_len);
-				}
-				names.emplace_back(reinterpret_cast<char *>(col_name), name_len > 0 ? name_len : 0);
-				types.push_back(
-				    ODBCTypes::ODBCToLogicalType(type_config, data_type, column_size, decimal_digits, type_name));
 			}
 		}
 		statement.reset();
